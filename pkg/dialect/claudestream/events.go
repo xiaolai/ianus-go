@@ -95,34 +95,7 @@ func (c *Client) dispatch(env inboundEnvelope, raw json.RawMessage) {
 		c.handleUser(env, raw)
 
 	case "result":
-		sid, tid := c.sessionAndTurn()
-		status := mapResultStatus(env.Subtype, env.IsError, env.StopReason)
-		if status == "failed" && c.isInterruptRequested() {
-			status = "cancelled"
-		}
-		res := dialect.TurnResult{
-			Status:            status,
-			Summary:           env.Result,
-			StopReason:        env.StopReason,
-			Usage:             dialect.CloneRaw(env.Usage),
-			PermissionDenials: dialect.CloneRaw(env.PermissionDenials),
-		}
-		if status == "failed" {
-			if env.Subtype != "" && env.Subtype != "success" {
-				res.Error = env.Subtype
-			} else {
-				res.Error = env.Result
-			}
-		}
-		kind := activity.KindTurnCompleted
-		switch status {
-		case "failed":
-			kind = activity.KindTurnFailed
-		case "cancelled":
-			kind = activity.KindTurnCancelled
-		}
-		c.emitter.Event(activity.LevelL0, kind, sid, tid, raw, raw)
-		c.completeTurn(res)
+		c.handleResult(env, raw)
 
 	default:
 		// Fail open on unknown frame types; L2 raw is already emitted verbatim.

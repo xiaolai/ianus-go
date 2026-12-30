@@ -78,7 +78,7 @@ func runFaultHelper(mode string) {
 			})
 		case "session/prompt":
 			sid, _ := msg.Params["sessionId"].(string)
-			handleFaultPrompt(mode, sid, msg.ID, write)
+			handleFaultPrompt(mode, sid, msg.ID, sc, write)
 		}
 	}
 }
@@ -117,7 +117,7 @@ func runClaudeCanaryHelper(sc *bufio.Scanner, write func(any)) {
 	}
 }
 
-func handleFaultPrompt(mode, sid string, id any, write func(any)) {
+func handleFaultPrompt(mode, sid string, id any, sc *bufio.Scanner, write func(any)) {
 	switch mode {
 	case "crash-mid-turn":
 		if f := os.Getenv(envCountFile); f != "" {
@@ -139,6 +139,44 @@ func handleFaultPrompt(mode, sid string, id any, write func(any)) {
 	case "unknown-field":
 		raw := fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"future_variant","futureField":{"x":42}}}}`+"\n", sid)
 		_, _ = io.WriteString(os.Stdout, raw)
+		write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+	case "approval-race":
+		write(map[string]any{
+			"jsonrpc": "2.0", "id": 7001, "method": "session/request_permission",
+			"params": map[string]any{
+				"sessionId": sid,
+				"toolCall":  map[string]any{"title": "race tool"},
+				"options": []map[string]any{
+					{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+					{"optionId": "reject_once", "name": "Deny", "kind": "reject_once"},
+				},
+			},
+		})
+		for sc.Scan() {
+			var inner struct {
+				ID     any    `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(sc.Bytes(), &inner)
+			if inner.Method == "session/cancel" {
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "cancelled"}})
+				return
+			}
+			if inner.ID != nil {
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "cancelled"}})
+				return
+			}
+		}
+	case "burst":
+		for i := range 60 {
+			write(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{
+					"sessionId": sid,
+					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": fmt.Sprintf("chunk-%d", i)}},
+				},
+			})
+		}
 		write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 	default:
 		write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})

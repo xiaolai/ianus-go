@@ -186,6 +186,47 @@ func TestBusSlowSubscriberBufOne(t *testing.T) {
 	if slow.Dropped() != 3 {
 		t.Fatalf("Dropped() = %d, want 3", slow.Dropped())
 	}
+
+	// Audit Finding #3: subsequent publish-drain cycles must recover and deliver
+	// real events instead of livelocking on repeated lag markers.
+	for wantSeq := int64(5); wantSeq <= 7; wantSeq++ {
+		bus.Publish(activity.Envelope{Level: activity.LevelL1, Kind: activity.KindMessageDelta})
+		select {
+		case ev := <-slow.Events():
+			if ev.Kind != activity.KindMessageDelta || ev.Seq != wantSeq {
+				t.Fatalf("expected real event seq=%d after lag recovery, got kind=%s seq=%d", wantSeq, ev.Kind, ev.Seq)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for recovered event seq=%d", wantSeq)
+		}
+	}
+	if slow.Dropped() != 3 {
+		t.Fatalf("Dropped() changed during recovered delivery = %d, want 3", slow.Dropped())
+	}
+
+	// Overflow a second time without draining -> lag marker re-arms honestly and recovers again.
+	bus.Publish(activity.Envelope{Level: activity.LevelL1, Kind: activity.KindMessageDelta}) // seq 8 buffered
+	bus.Publish(activity.Envelope{Level: activity.LevelL1, Kind: activity.KindMessageDelta}) // seq 9 dropped
+	if got := <-slow.Events(); got.Seq != 8 {
+		t.Fatalf("got seq %d, want 8", got.Seq)
+	}
+	bus.Publish(activity.Envelope{Level: activity.LevelL1, Kind: activity.KindMessageDelta}) // seq 10 triggers lag(9,9)
+	lag2 := <-slow.Events()
+	if lag2.Kind != activity.KindSubscriberLagged {
+		t.Fatalf("expected second lag marker, got %s", lag2.Kind)
+	}
+	var lag2Payload activity.Lagged
+	if err := json.Unmarshal(lag2.Payload, &lag2Payload); err != nil {
+		t.Fatalf("unmarshal second Lagged: %v", err)
+	}
+	if lag2Payload.MissedFrom != 9 || lag2Payload.CurrentSeq != 9 {
+		t.Fatalf("second Lagged = %+v, want {MissedFrom:9 CurrentSeq:9}", lag2Payload)
+	}
+	bus.Publish(activity.Envelope{Level: activity.LevelL1, Kind: activity.KindTurnCompleted}) // seq 11 delivered
+	ev11 := <-slow.Events()
+	if ev11.Kind != activity.KindTurnCompleted || ev11.Seq != 11 {
+		t.Fatalf("expected recovered seq 11, got kind=%s seq=%d", ev11.Kind, ev11.Seq)
+	}
 }
 
 func TestBusCloseIdempotentAndSubscribeAfterClose(t *testing.T) {

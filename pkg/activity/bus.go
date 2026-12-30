@@ -163,6 +163,7 @@ func (s *Subscription) deliver(e Envelope) {
 		return
 	}
 
+	lagEmitted := false
 	if s.lagging {
 		lagEnv := newLaggedEnvelope(s.missedFrom, s.lastMissed, e.TS)
 		select {
@@ -170,6 +171,7 @@ func (s *Subscription) deliver(e Envelope) {
 			s.lagging = false
 			s.missedFrom = 0
 			s.lastMissed = 0
+			lagEmitted = true
 		default:
 			s.dropped.Add(1)
 			s.lastMissed = e.Seq
@@ -181,9 +183,11 @@ func (s *Subscription) deliver(e Envelope) {
 	case s.ch <- e:
 	default:
 		s.dropped.Add(1)
-		s.lagging = true
-		s.missedFrom = e.Seq
-		s.lastMissed = e.Seq
+		if !lagEmitted {
+			s.lagging = true
+			s.missedFrom = e.Seq
+			s.lastMissed = e.Seq
+		}
 	}
 }
 

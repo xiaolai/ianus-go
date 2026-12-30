@@ -3,7 +3,6 @@ package claudestream
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -24,8 +23,15 @@ type pendingTurn struct {
 	turnID             string
 	firstOutput        bool
 	interruptRequested bool
+	abandoned          bool
 	done               bool
+	firstOutDone       chan struct{}
 	ch                 chan dialect.TurnResult
+}
+
+type firstOutputTask struct {
+	turnID string
+	done   chan struct{}
 }
 
 type controlTask struct {
@@ -48,38 +54,49 @@ type Client struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	writeMu  sync.Mutex
-	reqSeq   atomic.Int64
-	reqQueue chan controlTask
+	writeMu       sync.Mutex
+	reqSeq        atomic.Int64
+	reqQueue      chan controlTask
+	firstOutputCh chan struct{}
 
-	mu             sync.Mutex
-	closed         bool
-	nativeSession  string
-	logicalSession string
-	agentVersion   string
-	model          string
-	pendingCtrl    map[string]chan controlResponseBody
-	activeTurn     *pendingTurn
+	cancelMu         sync.Mutex
+	mu               sync.Mutex
+	closed           bool
+	nativeSession    string
+	logicalSession   string
+	agentVersion     string
+	model            string
+	pendingCtrl      map[string]chan controlResponseBody
+	activeTurn       *pendingTurn
+	firstOutputQueue []firstOutputTask
 }
 
 func newClient(tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOptions) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{
-		r:           tr.ReadCloser,
-		w:           tr.WriteCloser,
-		framer:      rpc.NewFramer(tr.ReadCloser, opts.MaxFrameBytes, opts.MaxJSONDepth),
-		emitter:     dialect.NewEmitter(dialect.ProviderClaude, dialect.DialectClaudeStream, cb, opts),
-		cb:          cb,
-		ctx:         ctx,
-		cancel:      cancel,
-		closedCh:    make(chan struct{}),
-		reqQueue:    make(chan controlTask, controlQueueSize),
-		pendingCtrl: make(map[string]chan controlResponseBody),
+		r:             tr.ReadCloser,
+		w:             tr.WriteCloser,
+		framer:        rpc.NewFramer(tr.ReadCloser, opts.MaxFrameBytes, opts.MaxJSONDepth),
+		emitter:       dialect.NewEmitter(dialect.ProviderClaude, dialect.DialectClaudeStream, cb, opts),
+		cb:            cb,
+		ctx:           ctx,
+		cancel:        cancel,
+		closedCh:      make(chan struct{}),
+		reqQueue:      make(chan controlTask, controlQueueSize),
+		firstOutputCh: make(chan struct{}, 1),
+		pendingCtrl:   make(map[string]chan controlResponseBody),
 	}
 
-	c.wg.Add(1 + controlWorkerCount)
+	extraWorkers := 0
+	if cb.OnFirstOutput != nil {
+		extraWorkers = 1
+	}
+	c.wg.Add(1 + controlWorkerCount + extraWorkers)
 	for range controlWorkerCount {
 		go c.controlWorker()
+	}
+	if cb.OnFirstOutput != nil {
+		go c.firstOutputWorker()
 	}
 	go c.readLoop()
 	return c
@@ -144,13 +161,16 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		ch:        make(chan dialect.TurnResult, 1),
 	}
 
+	c.cancelMu.Lock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		c.cancelMu.Unlock()
 		return dialect.TurnResult{}, dialect.ErrClientClosed
 	}
 	if c.activeTurn != nil {
 		c.mu.Unlock()
+		c.cancelMu.Unlock()
 		return dialect.TurnResult{}, dialect.ErrTurnInProgress
 	}
 	c.activeTurn = pt
@@ -158,6 +178,7 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		c.logicalSession = req.SessionID
 	}
 	c.mu.Unlock()
+	c.cancelMu.Unlock()
 
 	c.emitter.Event(activity.LevelL0, activity.KindTurnStarted, req.SessionID, req.TurnID, struct {
 		NativeID string `json:"native_id,omitempty"`
@@ -173,71 +194,20 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 
 	select {
 	case res := <-pt.ch:
+		c.waitFirstOutput(ctx, pt)
 		return res, nil
 	case <-ctx.Done():
-		c.removeTurn(pt)
+		c.abandonTurn(pt)
 		return dialect.TurnResult{}, ctx.Err()
 	case <-c.closedCh:
 		select {
 		case res := <-pt.ch:
+			c.waitFirstOutput(ctx, pt)
 			return res, nil
 		default:
 			return dialect.TurnResult{Status: "lost", Error: "connection closed"}, dialect.ErrClientClosed
 		}
 	}
-}
-
-// CancelTurn sends control_request subtype=interrupt and waits for control_response.
-func (c *Client) CancelTurn(ctx context.Context, _, turnID string) error {
-	pt := c.markInterruptRequested(turnID)
-	reqID := fmt.Sprintf("req_intr_%d", c.reqSeq.Add(1))
-	_, err := c.sendControlRequest(ctx, reqID, map[string]string{"subtype": "interrupt"})
-	if err != nil && errors.Is(err, dialect.ErrProtocol) {
-		c.clearInterruptRequested(pt)
-	}
-	return err
-}
-
-// Close closes the transport streams and waits for all internal goroutines.
-func (c *Client) Close() error {
-	err := c.shutdown()
-	c.wg.Wait()
-	return err
-}
-
-// Done returns a channel closed once shutdown begins.
-func (c *Client) Done() <-chan struct{} {
-	return c.closedCh
-}
-
-func (c *Client) shutdown() error {
-	var closeErr error
-	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.closed = true
-		for reqID, ch := range c.pendingCtrl {
-			close(ch)
-			delete(c.pendingCtrl, reqID)
-		}
-		if c.activeTurn != nil && !c.activeTurn.done {
-			c.activeTurn.done = true
-			c.activeTurn.ch <- dialect.TurnResult{Status: "lost", Error: "connection closed"}
-			close(c.activeTurn.ch)
-			c.activeTurn = nil
-		}
-		c.mu.Unlock()
-
-		c.cancel()
-		close(c.closedCh)
-
-		if c.r != nil {
-			closeErr = errors.Join(closeErr, c.r.Close())
-		}
-		if c.w != nil && any(c.w) != any(c.r) {
-			closeErr = errors.Join(closeErr, c.w.Close())
-		}
-	})
-	return closeErr
 }
 
 func (c *Client) sendControlRequest(ctx context.Context, reqID string, body any) (controlResponseBody, error) {
@@ -259,7 +229,10 @@ func (c *Client) sendControlRequest(ctx context.Context, reqID string, body any)
 		c.deletePendingCtrl(reqID)
 		return controlResponseBody{}, err
 	}
+	return c.awaitControlResponse(ctx, reqID, ch)
+}
 
+func (c *Client) awaitControlResponse(ctx context.Context, reqID string, ch <-chan controlResponseBody) (controlResponseBody, error) {
 	select {
 	case resp, ok := <-ch:
 		if !ok {
@@ -309,82 +282,4 @@ func (c *Client) deletePendingCtrl(reqID string) {
 	c.mu.Lock()
 	delete(c.pendingCtrl, reqID)
 	c.mu.Unlock()
-}
-
-func (c *Client) removeTurn(pt *pendingTurn) {
-	c.mu.Lock()
-	if c.activeTurn == pt {
-		c.activeTurn = nil
-	}
-	if !pt.done {
-		pt.done = true
-		close(pt.ch)
-	}
-	c.mu.Unlock()
-}
-
-func (c *Client) completeTurn(res dialect.TurnResult) {
-	c.mu.Lock()
-	pt := c.activeTurn
-	if pt == nil || pt.done {
-		c.mu.Unlock()
-		return
-	}
-	pt.done = true
-	c.activeTurn = nil
-	pt.ch <- res
-	close(pt.ch)
-	c.mu.Unlock()
-}
-
-func (c *Client) sessionAndTurn() (sessionID, turnID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.activeTurn != nil {
-		return c.activeTurn.sessionID, c.activeTurn.turnID
-	}
-	return c.logicalSession, ""
-}
-
-func (c *Client) markInterruptRequested(turnID string) *pendingTurn {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.activeTurn == nil || (turnID != "" && c.activeTurn.turnID != turnID) {
-		return nil
-	}
-	c.activeTurn.interruptRequested = true
-	return c.activeTurn
-}
-
-func (c *Client) clearInterruptRequested(pt *pendingTurn) {
-	if pt == nil {
-		return
-	}
-	c.mu.Lock()
-	if c.activeTurn == pt {
-		pt.interruptRequested = false
-	}
-	c.mu.Unlock()
-}
-
-func (c *Client) isInterruptRequested() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.activeTurn != nil && c.activeTurn.interruptRequested
-}
-
-func (c *Client) markFirstOutput() {
-	if c.cb.OnFirstOutput == nil {
-		return
-	}
-	var turnID string
-	c.mu.Lock()
-	if c.activeTurn != nil && !c.activeTurn.firstOutput {
-		c.activeTurn.firstOutput = true
-		turnID = c.activeTurn.turnID
-	}
-	c.mu.Unlock()
-	if turnID != "" {
-		c.cb.OnFirstOutput(turnID)
-	}
 }

@@ -8,7 +8,12 @@ const isolatedDirPerm = 0o700
 
 // ensureDirNoFollow fails closed on platforms lacking O_NOFOLLOW guarantees.
 func ensureDirNoFollow(dir string) error {
-	return fmt.Errorf("%w: O_NOFOLLOW directory enforcement unavailable for %q", ErrUnsupportedCapability, dir)
+	_, err := ensureDirNoFollowTracked(dir)
+	return err
+}
+
+func ensureDirNoFollowTracked(dir string) (bool, error) {
+	return false, fmt.Errorf("%w: O_NOFOLLOW directory enforcement unavailable for %q", ErrUnsupportedCapability, dir)
 }
 
 func verifyDirNoFollow(dir string) error {

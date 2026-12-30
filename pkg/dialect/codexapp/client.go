@@ -17,6 +17,7 @@ type pendingTurn struct {
 	nativeTurnID string
 	firstOutput  bool
 	done         bool
+	deferred     map[string]deferredCompletion
 	ch           chan dialect.TurnResult
 }
 
@@ -28,26 +29,30 @@ type Client struct {
 	clientName string
 	clientVer  string
 
-	mu            sync.Mutex
-	sessions      map[string]string // nativeThreadID -> sessionID
-	activeTurns   map[string]*pendingTurn
-	lastCompleted map[string]string // nativeThreadID -> last completed nativeTurnID
-	closed        bool
-	closeOnce     sync.Once
-	doneCh        chan struct{}
+	mu              sync.Mutex
+	sessions        map[string]string // nativeThreadID -> sessionID
+	activeTurns     map[string]*pendingTurn
+	lastCompleted   map[string]string              // nativeThreadID -> last completed nativeTurnID
+	abandonedNative map[string]map[string]struct{} // nativeThreadID -> abandoned nativeTurnIDs
+	taintedThreads  map[string]bool                // threads with an abandoned turn of unknown nativeTurnID
+	closed          bool
+	closeOnce       sync.Once
+	doneCh          chan struct{}
 }
 
 func newClient(tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOptions) *Client {
 	name, ver := dialect.ClientIdentity(opts)
 	c := &Client{
-		emitter:       dialect.NewEmitter(dialect.ProviderCodex, dialect.DialectCodexApp, cb, opts),
-		cb:            cb,
-		clientName:    name,
-		clientVer:     ver,
-		sessions:      make(map[string]string),
-		activeTurns:   make(map[string]*pendingTurn),
-		lastCompleted: make(map[string]string),
-		doneCh:        make(chan struct{}),
+		emitter:         dialect.NewEmitter(dialect.ProviderCodex, dialect.DialectCodexApp, cb, opts),
+		cb:              cb,
+		clientName:      name,
+		clientVer:       ver,
+		sessions:        make(map[string]string),
+		activeTurns:     make(map[string]*pendingTurn),
+		lastCompleted:   make(map[string]string),
+		abandonedNative: make(map[string]map[string]struct{}),
+		taintedThreads:  make(map[string]bool),
+		doneCh:          make(chan struct{}),
 	}
 
 	c.conn = rpc.NewConn(transportRWC{r: tr.ReadCloser, w: tr.WriteCloser}, rpc.ConnOptions{
@@ -187,7 +192,7 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		c.mu.Unlock()
 		return dialect.TurnResult{}, dialect.ErrClientClosed
 	}
-	if _, exists := c.activeTurns[req.NativeID]; exists {
+	if _, exists := c.activeTurns[req.NativeID]; exists || c.taintedThreads[req.NativeID] {
 		c.mu.Unlock()
 		return dialect.TurnResult{}, dialect.ErrTurnInProgress
 	}
@@ -204,21 +209,30 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		Model:    req.Model,
 	}, &resp)
 	if err != nil {
-		c.removeTurn(req.NativeID, pt)
+		if ctx.Err() != nil {
+			c.abandonTurn(req.NativeID, pt)
+		} else {
+			c.removeTurn(req.NativeID, pt)
+		}
 		return dialect.TurnResult{}, c.wrapCallError("turn/start", err)
 	}
 
+	var matched *deferredCompletion
+	sid, tid := pt.sessionID, pt.turnID
 	c.mu.Lock()
 	if !pt.done && resp.Turn.ID != "" {
-		pt.nativeTurnID = resp.Turn.ID
+		matched = c.bindNativeTurnLocked(req.NativeID, pt, resp.Turn.ID)
 	}
 	c.mu.Unlock()
+	if matched != nil {
+		c.emitAndFinish(pt, sid, tid, *matched)
+	}
 
 	select {
 	case res := <-pt.ch:
 		return res, nil
 	case <-ctx.Done():
-		c.removeTurn(req.NativeID, pt)
+		c.abandonTurn(req.NativeID, pt)
 		return dialect.TurnResult{}, ctx.Err()
 	case <-c.doneCh:
 		select {
@@ -231,10 +245,23 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 }
 
 // CancelTurn sends turn/interrupt for the active turn on nativeID.
+// When turnID is non-empty, it rejects stale, mismatched, or unstarted turn IDs
+// before dispatching turn/interrupt.
 func (c *Client) CancelTurn(ctx context.Context, nativeID, turnID string) error {
-	targetTurnID := turnID
+	var targetTurnID string
 	c.mu.Lock()
-	if pt, ok := c.activeTurns[nativeID]; ok && pt.nativeTurnID != "" {
+	if c.closed {
+		c.mu.Unlock()
+		return dialect.ErrClientClosed
+	}
+	pt := c.activeTurns[nativeID]
+	if turnID != "" {
+		if pt == nil || pt.done || pt.turnID != turnID || pt.nativeTurnID == "" {
+			c.mu.Unlock()
+			return fmt.Errorf("%w: %s", dialect.ErrTurnNotFound, turnID)
+		}
+		targetTurnID = pt.nativeTurnID
+	} else if pt != nil && !pt.done && pt.nativeTurnID != "" {
 		targetTurnID = pt.nativeTurnID
 	}
 	c.mu.Unlock()
@@ -269,79 +296,4 @@ func (c *Client) wrapCallError(method string, err error) error {
 		c.cb.OnAuthError(dialect.ProviderCodex, mapped)
 	}
 	return mapped
-}
-
-func (c *Client) removeTurn(threadID string, pt *pendingTurn) {
-	c.mu.Lock()
-	if cur, ok := c.activeTurns[threadID]; ok && cur == pt {
-		delete(c.activeTurns, threadID)
-	}
-	if !pt.done {
-		pt.done = true
-		close(pt.ch)
-	}
-	c.mu.Unlock()
-}
-
-func (c *Client) completeTurn(threadID, nativeTurnID string, res dialect.TurnResult) {
-	c.mu.Lock()
-	pt, ok := c.activeTurns[threadID]
-	if !ok || pt.done {
-		c.mu.Unlock()
-		return
-	}
-	if nativeTurnID != "" {
-		if c.lastCompleted[threadID] == nativeTurnID {
-			c.mu.Unlock()
-			return
-		}
-		if pt.nativeTurnID != "" && pt.nativeTurnID != nativeTurnID {
-			c.mu.Unlock()
-			return
-		}
-		c.lastCompleted[threadID] = nativeTurnID
-	}
-	pt.done = true
-	delete(c.activeTurns, threadID)
-	pt.ch <- res
-	close(pt.ch)
-	c.mu.Unlock()
-}
-
-func (c *Client) failAllTurns(reason string) {
-	c.mu.Lock()
-	for tid, pt := range c.activeTurns {
-		if !pt.done {
-			pt.done = true
-			pt.ch <- dialect.TurnResult{Status: "lost", Error: reason}
-			close(pt.ch)
-		}
-		delete(c.activeTurns, tid)
-	}
-	c.mu.Unlock()
-}
-
-func (c *Client) sessionAndTurn(threadID string) (sessionID, turnID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if pt, ok := c.activeTurns[threadID]; ok {
-		return pt.sessionID, pt.turnID
-	}
-	return c.sessions[threadID], ""
-}
-
-func (c *Client) markFirstOutput(threadID string) {
-	if c.cb.OnFirstOutput == nil {
-		return
-	}
-	var turnID string
-	c.mu.Lock()
-	if pt, ok := c.activeTurns[threadID]; ok && !pt.firstOutput {
-		pt.firstOutput = true
-		turnID = pt.turnID
-	}
-	c.mu.Unlock()
-	if turnID != "" {
-		c.cb.OnFirstOutput(turnID)
-	}
 }

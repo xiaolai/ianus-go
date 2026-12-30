@@ -125,6 +125,9 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	found := false
 	for _, a := range accts {
 		if a.AccountID == *acctID {
+			if a.Mode != isoMode {
+				return fmt.Errorf("account %q already registered with mode %s, requested %s", *acctID, modeName(a.Mode), *mode)
+			}
 			found = true
 			break
 		}
@@ -164,14 +167,20 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		if jErr := writeJSON(stdout, res); jErr != nil {
 			return jErr
 		}
-		return err
+	} else if err == nil {
+		_, _ = fmt.Fprintf(stdout, "turn=%s session=%s state=%d stop=%s\n", res.TurnID, res.SessionID, res.State, res.Result.StopReason)
+		if res.Result.Summary != "" {
+			_, _ = fmt.Fprintln(stdout, res.Result.Summary)
+		}
 	}
 	if err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(stdout, "turn=%s session=%s state=%d stop=%s\n", res.TurnID, res.SessionID, res.State, res.Result.StopReason)
-	if res.Result.Summary != "" {
-		_, _ = fmt.Fprintln(stdout, res.Result.Summary)
+	if res.State != state.TurnCompleted {
+		if res.Result.Error != "" {
+			return fmt.Errorf("turn %s ended in state %s: %s", res.TurnID, turnStateName(res.State), res.Result.Error)
+		}
+		return fmt.Errorf("turn %s ended in state %s", res.TurnID, turnStateName(res.State))
 	}
 	return nil
 }
@@ -285,10 +294,10 @@ func streamActivities(ctx context.Context, name string, args []string, stdout, s
 	}
 }
 
-func cmdCancel(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func cmdCancel(_ context.Context, args []string, _ io.Writer, stderr io.Writer) error {
 	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	_ = fs.String("home", "", "runtime home directory (default $HOME/.codices)")
 	turnID := fs.String("turn", "", "turn ID to cancel")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -296,17 +305,39 @@ func cmdCancel(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if strings.TrimSpace(*turnID) == "" {
 		return fmt.Errorf("cancel requires --turn <id>")
 	}
-	rt, err := openRuntime(ctx, *home)
-	if err != nil {
-		return err
-	}
-	defer closeRuntime(ctx, rt)
+	return fmt.Errorf("cross-process turn cancellation is unsupported (no daemon control socket for turn %q)", *turnID)
+}
 
-	if err := rt.CancelTurn(ctx, *turnID); err != nil {
-		return err
+func modeName(m state.IsolationMode) string {
+	switch m {
+	case state.IsolationIsolated:
+		return "isolated"
+	case state.IsolationNative:
+		return "native"
+	default:
+		return fmt.Sprintf("%d", m)
 	}
-	_, _ = fmt.Fprintf(stdout, "cancelled %s\n", *turnID)
-	return nil
+}
+
+func turnStateName(s state.TurnState) string {
+	switch s {
+	case state.TurnRunning:
+		return "running"
+	case state.TurnAwaitingApproval:
+		return "awaiting_approval"
+	case state.TurnInterrupting:
+		return "interrupting"
+	case state.TurnCompleted:
+		return "completed"
+	case state.TurnFailed:
+		return "failed"
+	case state.TurnCancelled:
+		return "cancelled"
+	case state.TurnLost:
+		return "lost"
+	default:
+		return fmt.Sprintf("%d", s)
+	}
 }
 
 func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) error {

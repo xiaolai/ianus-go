@@ -99,6 +99,16 @@ func (p *Pool) Acquire(ctx context.Context, key ServerKey, spec LaunchSpec) (*Se
 				p.mu.Unlock()
 				return srv, true, nil
 			}
+			// Wait for waitLoop to finish group cleanup, onServerExit crash
+			// accounting, and lease release before retrying or spawning.
+			wait := e.server.exitReconciled
+			p.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
 		}
 
 		if e == nil {
@@ -217,11 +227,13 @@ func (p *Pool) spawnAndCommit(
 		srv.setState(dec.NextState)
 		e.server = nil
 		attempts, lastErr := e.attempts, e.lastErr
-		finishStart()
 		p.mu.Unlock()
 		if p.cfg.LeaseStore != nil && leaseID != "" {
 			_ = p.cfg.LeaseStore.ReleaseLease(ctx, leaseID, LeaseStatusLost)
 		}
+		p.mu.Lock()
+		finishStart()
+		p.mu.Unlock()
 		p.notifyState(ctx, serverID, key, srv.Identity(), dec, attempts, lastErr, failErr)
 		return nil, false, failErr
 	}

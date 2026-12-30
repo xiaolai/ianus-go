@@ -343,7 +343,42 @@ type busEventSink struct {
 	rt *Runtime
 }
 
+func isCanonicalTurnLifecycleKind(kind activity.Kind) bool {
+	switch kind {
+	case activity.KindTurnStarted,
+		activity.KindTurnCompleted,
+		activity.KindTurnFailed,
+		activity.KindTurnCancelled,
+		activity.KindTurnLost:
+		return true
+	case activity.KindServerState,
+		activity.KindSessionState,
+		activity.KindMessageDelta,
+		activity.KindThoughtDelta,
+		activity.KindToolStarted,
+		activity.KindToolUpdated,
+		activity.KindToolCompleted,
+		activity.KindSubagentStarted,
+		activity.KindSubagentDone,
+		activity.KindApprovalReq,
+		activity.KindApprovalRes,
+		activity.KindUsageUpdated,
+		activity.KindPlanUpdated,
+		activity.KindRawFrame,
+		activity.KindDiagnosticStderr,
+		activity.KindSubscriberLagged:
+		return false
+	default:
+		return false
+	}
+}
+
 func (s busEventSink) Emit(env activity.Envelope) {
+	// Runtime is the sole publisher of canonical turn lifecycle events strictly
+	// after durable SQLite commit; preserve L2 RawFrame and all other events.
+	if isCanonicalTurnLifecycleKind(env.Kind) {
+		return
+	}
 	s.rt.publishEnvelope(context.Background(), env)
 }
 

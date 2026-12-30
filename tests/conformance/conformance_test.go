@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -82,72 +83,249 @@ func TestOversizedFrameRecovery(t *testing.T) {
 }
 
 func TestApprovalCancelAndFailServerRace(t *testing.T) {
-	router := approval.NewRouter(nil)
-	owner := approval.CallerOwner{SessionID: "s1", TurnID: "t1", AccountID: "a1", Generation: 1, Principal: "p1"}
-	ch1, err := router.Register(approval.PendingRequest{ApprovalID: "apr-1", ServerID: "srv-1", Kind: "command_exec"}, owner)
-	if err != nil {
-		t.Fatalf("Register 1: %v", err)
-	}
-	ch2, err := router.Register(approval.PendingRequest{ApprovalID: "apr-2", ServerID: "srv-1", Kind: "file_change"}, owner)
-	if err != nil {
-		t.Fatalf("Register 2: %v", err)
-	}
+	// Exercise approval registration vs CancelTurn and Close on the real Runtime.
+	wrapper := makeWrapper(t, "approval-race")
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); router.FailServer("srv-1", errors.New("eof")) }()
-	go func() { defer wg.Done(); router.FailTurn("t1", errors.New("cancel")) }()
-	wg.Wait()
+	t.Run("race_cancel", func(t *testing.T) {
+		ctx := context.Background()
+		home := t.TempDir()
+		rt := openTestRuntime(t, home, account.ProviderAgy, wrapper, 0)
+		defer func() { _ = rt.Close(ctx) }()
 
-	for i, ch := range []<-chan approval.Result{ch1, ch2} {
-		select {
-		case res := <-ch:
-			if !errors.Is(res.Err, approval.ErrServerLost) && !errors.Is(res.Err, approval.ErrTurnCancelled) {
-				t.Fatalf("ch%d unexpected err: %v", i+1, res.Err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("ch%d hung", i+1)
+		acct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{RegisterRequest: account.RegisterRequest{AccountID: "a-race-cancel", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn}})
+		if err != nil {
+			t.Fatalf("RegisterAccount: %v", err)
 		}
-	}
+		sess, err := rt.OpenSession(ctx, runtime.OpenSessionRequest{AccountID: acct.AccountID, CWD: home})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+
+		for i := range 10 {
+			tid := fmt.Sprintf("apr-cancel-%d", i)
+			done := make(chan runtime.TurnResult, 1)
+			go func() {
+				r, _ := rt.RunTurn(ctx, runtime.RunTurnRequest{TurnID: tid, SessionID: sess.SessionID, Prompt: "go"})
+				done <- r
+			}()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if err := rt.CancelTurn(ctx, tid); err == nil {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case res := <-done:
+				if !res.State.IsTerminal() {
+					t.Fatalf("iter %d: turn stayed non-terminal: %d", i, res.State)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iter %d: RunTurn hung during approval/cancel race", i)
+			}
+			if pending := rt.ListPendingApprovals(approval.Filter{TurnID: tid}); len(pending) != 0 {
+				t.Fatalf("iter %d: stranded pending approvals: %+v", i, pending)
+			}
+		}
+	})
+
+	t.Run("race_close", func(t *testing.T) {
+		for i := range 5 {
+			ctx := context.Background()
+			home := t.TempDir()
+			rt := openTestRuntime(t, home, account.ProviderAgy, wrapper, 0)
+			acct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{RegisterRequest: account.RegisterRequest{AccountID: "a-race-close", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn}})
+			if err != nil {
+				_ = rt.Close(ctx)
+				t.Fatalf("RegisterAccount: %v", err)
+			}
+			sess, err := rt.OpenSession(ctx, runtime.OpenSessionRequest{AccountID: acct.AccountID, CWD: home})
+			if err != nil {
+				_ = rt.Close(ctx)
+				t.Fatalf("OpenSession: %v", err)
+			}
+			tid := fmt.Sprintf("apr-close-%d", i)
+			done := make(chan runtime.TurnResult, 1)
+			go func() {
+				r, _ := rt.RunTurn(ctx, runtime.RunTurnRequest{TurnID: tid, SessionID: sess.SessionID, Prompt: "go"})
+				done <- r
+			}()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if len(rt.ListPendingApprovals(approval.Filter{TurnID: tid})) > 0 {
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			if err := rt.Close(ctx); err != nil {
+				t.Fatalf("iter %d: Close: %v", i, err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iter %d: RunTurn hung during approval/Close race", i)
+			}
+			if pending := rt.ListPendingApprovals(approval.Filter{TurnID: tid}); len(pending) != 0 {
+				t.Fatalf("iter %d: stranded pending approvals after Close: %+v", i, pending)
+			}
+		}
+	})
 }
 
 func TestSlowConsumerLagAndGapFreeCatchUp(t *testing.T) {
-	bus := activity.NewBus(activity.BusConfig{BufferSize: 1})
-	defer bus.Close()
-
-	slow := bus.Subscribe(activity.FilterAll(), 1)
-	defer slow.Close()
-
-	for i := int64(1); i <= 25; i++ {
-		bus.Publish(activity.Envelope{Seq: i, TS: time.Now().UTC(), Level: activity.LevelL1, Kind: activity.KindMessageDelta})
-	}
-	if slow.Dropped() == 0 {
-		t.Fatal("expected slow subscriber to drop events")
-	}
-	<-slow.Events() // drain first buffered item
-	// Trigger lag marker emission on next publish.
-	bus.Publish(activity.Envelope{Seq: 26, TS: time.Now().UTC(), Level: activity.LevelL1, Kind: activity.KindMessageDelta})
-	ev := <-slow.Events()
-	if ev.Kind != activity.KindSubscriberLagged {
-		t.Fatalf("expected KindSubscriberLagged, got %s", ev.Kind)
-	}
-
-	// Verify gap-free SQLite catch-up through Runtime.SubscribeFrom.
 	ctx := context.Background()
 	home := t.TempDir()
-	rt := openTestRuntime(t, home, account.ProviderAgy, makeWrapper(t, "unknown-field"), 0)
-	defer func() { _ = rt.Close(ctx) }()
-	acct, _ := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{RegisterRequest: account.RegisterRequest{AccountID: "a-lag", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn}})
-	sess, _ := rt.OpenSession(ctx, runtime.OpenSessionRequest{AccountID: acct.AccountID, CWD: home})
-	_, _ = rt.RunTurn(ctx, runtime.RunTurnRequest{TurnID: "lag-t1", SessionID: sess.SessionID, Prompt: "hi"})
-
-	hist, sub, err := rt.SubscribeFrom(ctx, 1, activity.FilterAll())
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = home
+	cfg.GOOS = "darwin"
+	cfg.KillGrace = 250 * time.Millisecond
+	cfg.BusBufferSize = 4
+	cfg.BinaryOverrides = map[account.Provider]string{account.ProviderAgy: makeWrapper(t, "burst")}
+	rt, err := runtime.Open(ctx, cfg)
 	if err != nil {
-		t.Fatalf("SubscribeFrom: %v", err)
+		t.Fatalf("runtime.Open: %v", err)
 	}
-	defer sub.Close()
-	if len(hist) == 0 || hist[0].Seq != 2 {
-		t.Fatalf("expected catch-up starting at seq 2, got len=%d first=%+v", len(hist), hist)
+	defer func() { _ = rt.Close(ctx) }()
+
+	acct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{RegisterRequest: account.RegisterRequest{AccountID: "a-lag", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn}})
+	if err != nil {
+		t.Fatalf("RegisterAccount: %v", err)
+	}
+	sess, err := rt.OpenSession(ctx, runtime.OpenSessionRequest{AccountID: acct.AccountID, CWD: home})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	// Slow consumer with tiny buffer drops and receives KindSubscriberLagged.
+	slow := rt.Subscribe(activity.FilterAll())
+	defer slow.Close()
+
+	// Fast reader goroutines subscribe concurrently during active burst publishing.
+	turnFinished := make(chan struct{})
+	var turnRes runtime.TurnResult
+	go func() {
+		defer close(turnFinished)
+		turnRes, _ = rt.RunTurn(ctx, runtime.RunTurnRequest{TurnID: "lag-t1", SessionID: sess.SessionID, Prompt: "burst"})
+	}()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			hist, sub, sErr := rt.SubscribeFrom(ctx, 0, activity.FilterAll())
+			if sErr != nil {
+				errCh <- sErr
+				return
+			}
+			var live []activity.Envelope
+			drainDone := make(chan struct{})
+			go func() {
+				defer close(drainDone)
+				for {
+					select {
+					case env, ok := <-sub.Events():
+						if !ok {
+							return
+						}
+						live = append(live, env)
+					case <-turnFinished:
+						for {
+							select {
+							case env, ok := <-sub.Events():
+								if !ok {
+									return
+								}
+								live = append(live, env)
+							default:
+								return
+							}
+						}
+					}
+				}
+			}()
+			<-drainDone
+			dropped := sub.Dropped()
+			sub.Close()
+
+			var lastHist int64
+			if len(hist) > 0 {
+				lastHist = hist[len(hist)-1].Seq
+			}
+			if len(live) > 0 && live[0].Kind != activity.KindSubscriberLagged && live[0].Seq <= lastHist {
+				errCh <- fmt.Errorf("sub[%d]: duplicate across seam lastHist=%d firstLive=%d", idx, lastHist, live[0].Seq)
+				return
+			}
+			if dropped == 0 {
+				stitched := append(hist, live...)
+				for j := 1; j < len(stitched); j++ {
+					if stitched[j].Seq != stitched[j-1].Seq+1 {
+						errCh <- fmt.Errorf("sub[%d]: gap/dup between %d and %d", idx, stitched[j-1].Seq, stitched[j].Seq)
+						return
+					}
+				}
+			}
+		}(i)
+		time.Sleep(time.Millisecond)
+	}
+	<-turnFinished
+	if turnRes.State != state.TurnCompleted {
+		t.Fatalf("burst turn = %+v", turnRes)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	if slow.Dropped() == 0 {
+		t.Fatalf("expected slow subscriber (buf=4) to drop events during burst")
+	}
+	// Trigger/consume lag marker and catch up cleanly via SQLite SubscribeFrom.
+	var lastSeq int64
+	sawLag := false
+drainSlow:
+	for {
+		select {
+		case ev := <-slow.Events():
+			if ev.Kind == activity.KindSubscriberLagged {
+				sawLag = true
+			} else if !sawLag {
+				lastSeq = ev.Seq
+			}
+		default:
+			break drainSlow
+		}
+	}
+	if !sawLag {
+		// Emit one more event via a second short turn to surface the lag marker if buffer stayed full.
+		if _, err := rt.RunTurn(ctx, runtime.RunTurnRequest{TurnID: "lag-t2", SessionID: sess.SessionID, Prompt: "trigger"}); err != nil {
+			t.Fatalf("trigger turn: %v", err)
+		}
+		for {
+			select {
+			case ev := <-slow.Events():
+				if ev.Kind == activity.KindSubscriberLagged {
+					sawLag = true
+				}
+			default:
+				goto doneLag
+			}
+		}
+	}
+doneLag:
+	if !sawLag {
+		t.Fatal("expected KindSubscriberLagged marker from slow subscriber")
+	}
+
+	hist, catchSub, err := rt.SubscribeFrom(ctx, lastSeq, activity.FilterAll())
+	if err != nil {
+		t.Fatalf("SubscribeFrom catch-up: %v", err)
+	}
+	defer catchSub.Close()
+	if len(hist) == 0 || hist[0].Seq != lastSeq+1 {
+		t.Fatalf("expected catch-up starting at seq %d, got len=%d first=%+v", lastSeq+1, len(hist), hist)
 	}
 	for i := 1; i < len(hist); i++ {
 		if hist[i].Seq != hist[i-1].Seq+1 {

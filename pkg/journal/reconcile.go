@@ -24,12 +24,20 @@ type detachedSessionRow struct {
 	sessionID, serverID, accountID, provider, dialect string
 }
 
-// ReconcileCrash checks active leases and non-stopped servers on startup using
-// alive(pid, osStartTime). Dead leases are sealed as 'lost', dead servers are
-// marked ServerStopped, active/resuming sessions on dead servers are detached,
-// and active turns on dead leases/servers are sealed as TurnLost (never
-// replayed). All state changes and L0 audit activities commit atomically
-// before onCommit runs.
+type procIdentityKey struct {
+	pid       int
+	startTime uint64
+}
+
+// ReconcileCrash checks active leases, non-stopped servers, and stopped servers
+// with orphaned active sessions or turns on startup using alive(pid, osStartTime).
+// Dead leases are sealed as 'lost' and only seal their own turn; a dead lease
+// never condemns a live replacement server sharing the same server_id. Dead
+// non-stopped servers are marked ServerStopped, active/resuming sessions on
+// dead or stopped servers are detached, and orphaned active turns (unless held
+// by a live lease) are sealed as TurnLost (never replayed) without emitting
+// duplicate server-stop events for already stopped servers. All state changes
+// and L0 audit activities commit atomically before onCommit runs.
 func (s *Store) ReconcileCrash(
 	ctx context.Context,
 	alive func(pid int, startTime uint64) bool,
@@ -38,8 +46,23 @@ func (s *Store) ReconcileCrash(
 	var report ReconcileReport
 	_, err := s.CommitAndPublish(ctx, func(tx *Tx) ([]ActivityRecord, error) {
 		var events []ActivityRecord
-		deadServers := map[string]struct{}{}
+		aliveCache := map[procIdentityKey]bool{}
+		isAlive := func(pid int, startTime uint64) bool {
+			if pid <= 0 || alive == nil {
+				return false
+			}
+			key := procIdentityKey{pid: pid, startTime: startTime}
+			if cached, ok := aliveCache[key]; ok {
+				return cached
+			}
+			ok := alive(pid, startTime)
+			aliveCache[key] = ok
+			return ok
+		}
+
+		orphanServers := map[string]struct{}{}
 		deadTurns := map[string]struct{}{}
+		liveTurns := map[string]struct{}{}
 
 		leases, err := listActiveLeasesTx(ctx, tx.tx)
 		if err != nil {
@@ -47,7 +70,10 @@ func (s *Store) ReconcileCrash(
 		}
 		for _, l := range leases {
 			report.CheckedLeases++
-			if alive != nil && alive(l.pid, l.startTime) {
+			if isAlive(l.pid, l.startTime) {
+				if l.turnID != "" {
+					liveTurns[l.turnID] = struct{}{}
+				}
 				continue
 			}
 			if _, err := tx.tx.ExecContext(ctx, `UPDATE leases SET status = 'lost', released_at = ? WHERE lease_id = ?`, tx.now, l.leaseID); err != nil {
@@ -55,7 +81,6 @@ func (s *Store) ReconcileCrash(
 			}
 			report.LostLeases++
 			report.StaleLocksReleased++
-			deadServers[l.serverID] = struct{}{}
 			if l.turnID != "" {
 				deadTurns[l.turnID] = struct{}{}
 			}
@@ -66,14 +91,10 @@ func (s *Store) ReconcileCrash(
 			return nil, err
 		}
 		for _, si := range servers {
-			_, markedDead := deadServers[si.serverID]
-			if !markedDead && (si.pid <= 0 || alive == nil || !alive(si.pid, si.startTime)) {
-				markedDead = true
-				deadServers[si.serverID] = struct{}{}
-			}
-			if !markedDead {
+			if isAlive(si.pid, si.startTime) {
 				continue
 			}
+			orphanServers[si.serverID] = struct{}{}
 			if _, err := tx.tx.ExecContext(ctx, `
 UPDATE servers
 SET state = ?, last_error = 'process lost before startup reconciliation', updated_at = ?
@@ -93,7 +114,15 @@ WHERE server_id = ?`, ServerStopped, tx.now, si.serverID); err != nil {
 			})
 		}
 
-		serverIDs := sortedKeys(deadServers)
+		stoppedWithOrphans, err := listStoppedServersWithOrphansTx(ctx, tx.tx)
+		if err != nil {
+			return nil, err
+		}
+		for _, serverID := range stoppedWithOrphans {
+			orphanServers[serverID] = struct{}{}
+		}
+
+		serverIDs := sortedKeys(orphanServers)
 		for _, serverID := range serverIDs {
 			detached, err := detachSessionsForServerTx(ctx, tx.tx, serverID, tx.now)
 			if err != nil {
@@ -124,6 +153,9 @@ WHERE server_id = ?`, ServerStopped, tx.now, si.serverID); err != nil {
 		}
 
 		for _, turnID := range sortedKeys(deadTurns) {
+			if _, live := liveTurns[turnID]; live {
+				continue
+			}
 			var (
 				sessionID, serverID, accountID string
 				state                          uint8
@@ -203,6 +235,32 @@ ORDER BY server_id ASC`, ServerStopped)
 			return nil, fmt.Errorf("journal: scan server: %w", err)
 		}
 		out = append(out, si)
+	}
+	return out, rows.Err()
+}
+
+func listStoppedServersWithOrphansTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT s.server_id
+FROM servers s
+WHERE s.state = ?
+  AND (
+    EXISTS (SELECT 1 FROM sessions sess WHERE sess.server_id = s.server_id AND sess.state IN (?, ?))
+    OR EXISTS (SELECT 1 FROM turns t WHERE t.server_id = s.server_id AND t.state IN (0, 1, 2))
+  )
+ORDER BY s.server_id ASC`, ServerStopped, SessionActive, SessionResuming)
+	if err != nil {
+		return nil, fmt.Errorf("journal: query stopped servers with orphans: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []string
+	for rows.Next() {
+		var serverID string
+		if err := rows.Scan(&serverID); err != nil {
+			return nil, fmt.Errorf("journal: scan stopped server with orphan: %w", err)
+		}
+		out = append(out, serverID)
 	}
 	return out, rows.Err()
 }

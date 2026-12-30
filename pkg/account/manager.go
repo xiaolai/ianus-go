@@ -80,6 +80,7 @@ func (m *Manager) Register(ctx context.Context, req RegisterRequest) (Account, e
 	}
 	req.ProfileDir = profileDir
 
+	var createdDirs []string
 	checkOverlap := func(existingDirs []string) error {
 		for _, dir := range existingDirs {
 			overlap, err := PathsOverlapOrNest(profileDir, dir)
@@ -90,17 +91,20 @@ func (m *Manager) Register(ctx context.Context, req RegisterRequest) (Account, e
 				return fmt.Errorf("%w: %q overlaps %q", state.ErrPathOverlap, profileDir, dir)
 			}
 		}
+		if req.Mode == state.IsolationIsolated {
+			var err error
+			_, createdDirs, err = ensureIsolatedDirsTracked(rootBase, profileDir, req.Provider)
+			if err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
 	acct, err := m.store.RegisterAccountTx(ctx, req, checkOverlap)
 	if err != nil {
+		removeCreatedDirs(createdDirs)
 		return Account{}, err
-	}
-	if req.Mode == state.IsolationIsolated {
-		if _, err := ensureIsolatedDirs(rootBase, profileDir, req.Provider); err != nil {
-			return Account{}, err
-		}
 	}
 	return acct, nil
 }

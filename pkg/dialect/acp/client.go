@@ -27,6 +27,7 @@ type Client struct {
 	clientName string
 	clientVer  string
 
+	cancelMu      sync.Mutex
 	mu            sync.Mutex
 	sessions      map[string]string // nativeSessionID -> logical sessionID
 	activePrompts map[string]*activePrompt
@@ -192,9 +193,11 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 	if req.NativeID == "" {
 		return dialect.TurnResult{}, fmt.Errorf("%w: empty native session id", dialect.ErrProtocol)
 	}
+	c.cancelMu.Lock()
 	c.mu.Lock()
 	if _, exists := c.activePrompts[req.NativeID]; exists {
 		c.mu.Unlock()
+		c.cancelMu.Unlock()
 		return dialect.TurnResult{}, dialect.ErrTurnInProgress
 	}
 	c.activePrompts[req.NativeID] = &activePrompt{sessionID: req.SessionID, turnID: req.TurnID}
@@ -202,6 +205,7 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		c.sessions[req.NativeID] = req.SessionID
 	}
 	c.mu.Unlock()
+	c.cancelMu.Unlock()
 
 	c.emitter.Event(activity.LevelL0, activity.KindTurnStarted, req.SessionID, req.TurnID, struct {
 		NativeID string `json:"native_id"`
@@ -240,7 +244,20 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 }
 
 // CancelTurn sends the ACP session/cancel notification for nativeID.
-func (c *Client) CancelTurn(ctx context.Context, nativeID, _ string) error {
+// When turnID is non-empty, it rejects stale or mismatched turn IDs before
+// dispatching session/cancel and serializes targeting against turn replacement.
+func (c *Client) CancelTurn(ctx context.Context, nativeID, turnID string) error {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	if turnID != "" {
+		c.mu.Lock()
+		ap := c.activePrompts[nativeID]
+		match := ap != nil && ap.turnID == turnID
+		c.mu.Unlock()
+		if !match {
+			return fmt.Errorf("%w: %s", dialect.ErrTurnNotFound, turnID)
+		}
+	}
 	return c.conn.Notify(ctx, "session/cancel", sessionIDParams{SessionID: nativeID})
 }
 

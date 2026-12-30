@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
@@ -15,6 +16,52 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
 
+var allowedBackendExtraKeys = map[string]struct{}{
+	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": {},
+	"DISABLE_TELEMETRY":                        {},
+	"DO_NOT_TRACK":                             {},
+	"NO_COLOR":                                 {},
+	"TERM":                                     {},
+	"ANTHROPIC_DEFAULT_SONNET_MODEL":           {},
+	"ANTHROPIC_DEFAULT_OPUS_MODEL":             {},
+	"ANTHROPIC_DEFAULT_HAIKU_MODEL":            {},
+}
+
+func validateBackendEnvPrecheck(env account.BackendEnv) error {
+	for _, f := range []struct{ name, val string }{
+		{"Ref", env.Ref}, {"BaseURL", env.BaseURL}, {"AuthToken", env.AuthToken},
+		{"APIKey", env.APIKey}, {"Model", env.Model}, {"SmallModel", env.SmallModel},
+	} {
+		if hasControlChar(f.val) {
+			return fmt.Errorf("%w: unsafe control character in %s", account.ErrInvalidBackendEnv, f.name)
+		}
+	}
+	if env.BaseURL != "" {
+		u, err := url.Parse(env.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("%w: BaseURL must be an http(s) URL with host", account.ErrInvalidBackendEnv)
+		}
+	}
+	for k, v := range env.Extra {
+		if _, ok := allowedBackendExtraKeys[k]; !ok {
+			return fmt.Errorf("%w: Extra key %q is not allowlisted", account.ErrInvalidBackendEnv, k)
+		}
+		if hasControlChar(v) {
+			return fmt.Errorf("%w: unsafe control character in Extra[%q]", account.ErrInvalidBackendEnv, k)
+		}
+	}
+	return nil
+}
+
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func (rt *Runtime) registerAccount(ctx context.Context, req RegisterAccountRequest) (account.Account, error) {
 	if req.BackendEnv != nil {
 		if req.Mode == state.IsolationNative {
@@ -23,108 +70,26 @@ func (rt *Runtime) registerAccount(ctx context.Context, req RegisterAccountReque
 		if req.Provider != account.ProviderClaude {
 			return account.Account{}, account.ErrBackendEnvProvider
 		}
-		if err := rt.accounts.RegisterBackendEnv(req.AccountID, *req.BackendEnv); err != nil {
+		if err := validateBackendEnvPrecheck(*req.BackendEnv); err != nil {
 			return account.Account{}, err
 		}
 		if req.BackendEnvRef == "" && req.BackendEnv.Ref != "" {
 			req.BackendEnvRef = req.BackendEnv.Ref
 		}
 	}
-	return rt.accounts.Register(ctx, req.RegisterRequest)
-}
 
-func (rt *Runtime) startServer(ctx context.Context, accountID string, opts ServerOptions) (ServerInfo, error) {
-	rp, err := rt.accounts.Resolve(ctx, accountID, opts.ExpectedGen)
+	rt.accountEnvMu.Lock()
+	defer rt.accountEnvMu.Unlock()
+	acct, err := rt.accounts.Register(ctx, req.RegisterRequest)
 	if err != nil {
-		return ServerInfo{}, err
+		return account.Account{}, err
 	}
-	d, ok := rt.registry.ForProvider(dialect.Provider(rp.Account.Provider))
-	if !ok {
-		return ServerInfo{}, fmt.Errorf("%w: %s", ErrDialectNotFound, rp.Account.Provider)
-	}
-	key := proc.ServerKey{
-		Dialect:        string(d.ID()),
-		Provider:       string(rp.Account.Provider),
-		AccountID:      rp.Account.AccountID,
-		IsolationScope: rp.IsolationScope,
-	}
-
-	rt.mu.Lock()
-	if rt.closed {
-		rt.mu.Unlock()
-		return ServerInfo{}, ErrRuntimeClosed
-	}
-	if existing, found := rt.serversByKey[key]; found {
-		if _, live := rt.pool.Get(key); live {
-			info := snapshotServer(existing)
-			rt.mu.Unlock()
-			return info, nil
+	if req.BackendEnv != nil {
+		if err := rt.accounts.RegisterBackendEnv(req.AccountID, *req.BackendEnv); err != nil {
+			return account.Account{}, err
 		}
-		delete(rt.servers, existing.srv.ID())
-		delete(rt.serversByKey, key)
 	}
-	rt.mu.Unlock()
-
-	bin := opts.BinaryPath
-	if bin == "" && rt.cfg.BinaryOverrides != nil {
-		bin = rt.cfg.BinaryOverrides[rp.Account.Provider]
-	}
-	plan, err := d.BuildLaunchPlan(profileToDialect(rp), dialect.LaunchOptions{
-		BinaryPath: bin, CWD: opts.CWD, Model: opts.Model, ReasoningEffort: opts.ReasoningEffort,
-		AdditionalDirs: opts.AdditionalDirs, NoPersistence: opts.NoPersistence,
-		ClaudeBare: opts.ClaudeBare, ExtraFlags: opts.ExtraFlags,
-	})
-	if err != nil {
-		_ = rp.CleanupGrokSock()
-		return ServerInfo{}, err
-	}
-	rt.leases.registerKey(key)
-	srv, reused, err := rt.pool.Acquire(ctx, key, planToProc(plan))
-	if err != nil {
-		_ = rp.CleanupGrokSock()
-		return ServerInfo{}, err
-	}
-	if reused {
-		rt.mu.Lock()
-		if existing, found := rt.servers[srv.ID()]; found {
-			info := snapshotServer(existing)
-			rt.mu.Unlock()
-			return info, nil
-		}
-		rt.mu.Unlock()
-	}
-
-	serverID := srv.ID()
-	cb := dialect.Callbacks{
-		Sink:          busEventSink{rt: rt},
-		OnFirstOutput: rt.handleFirstOutput,
-		Approvals: dialect.ApprovalHandlerFunc(func(aCtx context.Context, req dialect.ApprovalRequest) (dialect.ApprovalDecision, error) {
-			return rt.handleApprovalRequest(aCtx, serverID, req)
-		}),
-	}
-	client, err := d.Attach(ctx, dialect.Transport{ReadCloser: srv.Stdout(), WriteCloser: srv.Stdin(), StderrRing: srv.StderrBytes}, cb, dialect.AttachOptions{
-		ServerID: serverID, AccountID: rp.Account.AccountID, ClientName: opts.ClientName, ClientVersion: opts.ClientVersion,
-		MaxFrameBytes: rt.cfg.MaxFrameBytes, MaxJSONDepth: rt.cfg.MaxJSONDepth, Redactor: rt.redactor, Clock: rt.cfg.Clock,
-	})
-	if err != nil {
-		_ = rt.pool.Stop(ctx, key)
-		_ = rp.CleanupGrokSock()
-		return ServerInfo{}, err
-	}
-	protoInfo, err := client.Initialize(ctx)
-	if err != nil {
-		_ = rt.pool.Stop(ctx, key)
-		_ = client.Close()
-		_ = rp.CleanupGrokSock()
-		return ServerInfo{}, err
-	}
-
-	att := &attachedServer{key: key, srv: srv, client: client, dialect: d, profile: rp, info: protoInfo}
-	rt.mu.Lock()
-	rt.servers[serverID] = att
-	rt.serversByKey[key] = att
-	rt.mu.Unlock()
-	return snapshotServer(att), nil
+	return acct, nil
 }
 
 func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Session, error) {
@@ -149,6 +114,9 @@ func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Ses
 	if sid == "" {
 		sid = fmt.Sprintf("sess-%d-%d", rt.now().UnixNano(), rt.nextSessionID.Add(1))
 	}
+	if _, err := rt.accounts.VerifyOwnership(ctx, att.profile.Account.AccountID, att.profile.Account.Generation, att.profile.Account.IdentityDigest); err != nil {
+		return Session{}, err
+	}
 	var (
 		nativeID string
 		err      error
@@ -171,7 +139,30 @@ func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Ses
 	if err != nil {
 		return Session{}, err
 	}
+	rt.mu.Lock()
+	rt.sessionDigests[sid] = att.profile.Account.IdentityDigest
+	rt.mu.Unlock()
 	return sessionFromJournal(rec), nil
+}
+
+func (rt *Runtime) checkTurnDedup(ctx context.Context, principal, sessionID, reqID string, digest [32]byte) (TurnResult, bool, error) {
+	existing, gErr := rt.store.GetTurnByRequestKey(ctx, principal, sessionID, reqID)
+	if errors.Is(gErr, journal.ErrNotFound) {
+		return TurnResult{}, false, nil
+	}
+	if gErr != nil {
+		return TurnResult{}, false, gErr
+	}
+	switch state.CheckRequestDigest(existing.RequestDigest, true, digest) {
+	case state.DedupReturnExisting:
+		return TurnResult{TurnID: existing.TurnID, SessionID: existing.SessionID, State: state.TurnState(existing.State), CommittedOutput: existing.CommittedOutput, Deduplicated: true}, true, nil
+	case state.DedupRejectConflict:
+		return TurnResult{}, false, state.ErrDuplicateConflict
+	case state.DedupAcceptNew:
+		return TurnResult{}, false, nil
+	default:
+		return TurnResult{}, false, state.ErrDuplicateConflict
+	}
 }
 
 func (rt *Runtime) runTurn(ctx context.Context, req RunTurnRequest) (TurnResult, error) {
@@ -192,33 +183,46 @@ func (rt *Runtime) runTurn(ctx context.Context, req RunTurnRequest) (TurnResult,
 		reqID = turnID
 	}
 	digest := turnRequestDigest(req.Prompt, req.Model)
-	if existing, gErr := rt.store.GetTurnByRequestKey(ctx, principal, req.SessionID, reqID); gErr == nil {
-		switch state.CheckRequestDigest(existing.RequestDigest, true, digest) {
-		case state.DedupReturnExisting:
-			return TurnResult{TurnID: existing.TurnID, SessionID: existing.SessionID, State: state.TurnState(existing.State), CommittedOutput: existing.CommittedOutput, Deduplicated: true}, nil
-		case state.DedupRejectConflict:
-			return TurnResult{}, state.ErrDuplicateConflict
-		case state.DedupAcceptNew:
-		}
-	} else if !errors.Is(gErr, journal.ErrNotFound) {
-		return TurnResult{}, gErr
+	if dup, hit, dErr := rt.checkTurnDedup(ctx, principal, req.SessionID, reqID, digest); dErr != nil {
+		return TurnResult{}, dErr
+	} else if hit {
+		return dup, nil
 	}
 
-	acct, err := rt.store.GetAccount(ctx, sess.AccountID)
-	if err != nil {
-		return TurnResult{}, err
-	}
-	if _, err := rt.accounts.VerifyOwnership(ctx, sess.AccountID, sess.AccountGeneration, acct.IdentityDigest); err != nil {
-		return TurnResult{}, err
-	}
 	rt.mu.Lock()
 	att, ok := rt.servers[sess.ServerID]
+	boundDigest, hasSessionDigest := rt.sessionDigests[sess.SessionID]
 	rt.mu.Unlock()
 	if !ok {
 		return TurnResult{}, fmt.Errorf("%w: %s", ErrServerNotFound, sess.ServerID)
 	}
+	expectedDigest := att.profile.Account.IdentityDigest
+	if hasSessionDigest {
+		expectedDigest = boundDigest
+	}
+	if _, err := rt.accounts.VerifyOwnership(ctx, sess.AccountID, sess.AccountGeneration, expectedDigest); err != nil {
+		return TurnResult{}, err
+	}
+
+	at := &activeTurn{
+		turnID: turnID, sessionID: sess.SessionID, serverID: sess.ServerID, nativeID: sess.NativeID,
+		owner: approval.CallerOwner{SessionID: sess.SessionID, TurnID: turnID, AccountID: sess.AccountID, Generation: sess.AccountGeneration, Principal: principal},
+		st:    state.TurnRunning, client: att.client, provider: account.Provider(sess.Provider), dialectID: sess.Dialect,
+	}
 
 	rt.publishMu.Lock()
+	rt.mu.Lock()
+	closed := rt.closed
+	_, liveServer := rt.servers[sess.ServerID]
+	rt.mu.Unlock()
+	if closed {
+		rt.publishMu.Unlock()
+		return TurnResult{}, ErrRuntimeClosed
+	}
+	if !liveServer {
+		rt.publishMu.Unlock()
+		return TurnResult{}, fmt.Errorf("%w: %s", ErrServerNotFound, sess.ServerID)
+	}
 	_, err = rt.store.CommitAndPublish(ctx, func(tx *journal.Tx) ([]journal.ActivityRecord, error) {
 		if _, cErr := tx.CreateTurn(ctx, journal.TurnRecord{
 			TurnID: turnID, SessionID: sess.SessionID, ServerID: sess.ServerID, AccountID: sess.AccountID,
@@ -233,19 +237,23 @@ func (rt *Runtime) runTurn(ctx context.Context, req RunTurnRequest) (TurnResult,
 			Kind: string(activity.KindTurnStarted), Payload: mustJSON(map[string]any{"state": state.TurnRunning}),
 		}}, nil
 	}, rt.publishCommitted)
+	if err == nil {
+		rt.mu.Lock()
+		rt.turns[turnID] = at
+		rt.mu.Unlock()
+	}
 	rt.publishMu.Unlock()
 	if err != nil {
+		if errors.Is(err, journal.ErrConflict) || errors.Is(err, journal.ErrActiveTurnExists) {
+			if dup, hit, dErr := rt.checkTurnDedup(ctx, principal, req.SessionID, reqID, digest); dErr != nil {
+				return TurnResult{}, dErr
+			} else if hit {
+				return dup, nil
+			}
+		}
 		return TurnResult{}, err
 	}
 
-	at := &activeTurn{
-		turnID: turnID, sessionID: sess.SessionID, serverID: sess.ServerID, nativeID: sess.NativeID,
-		owner: approval.CallerOwner{SessionID: sess.SessionID, TurnID: turnID, AccountID: sess.AccountID, Generation: sess.AccountGeneration, Principal: principal},
-		st:    state.TurnRunning, client: att.client, provider: account.Provider(sess.Provider), dialectID: sess.Dialect,
-	}
-	rt.mu.Lock()
-	rt.turns[turnID] = at
-	rt.mu.Unlock()
 	res := rt.executeTurn(ctx, at, req.Prompt, req.Model)
 	return res, res.Err
 }
@@ -264,6 +272,11 @@ func (rt *Runtime) cancelTurn(ctx context.Context, turnID string) error {
 }
 
 func (rt *Runtime) subscribeFrom(ctx context.Context, afterSeq int64, filter activity.Filter) ([]activity.Envelope, *activity.Subscription, error) {
+	// Hold publishMu across Subscribe and SQLite replay so no publisher can slip
+	// between them and cause duplicates or pre-return buffer overflow.
+	rt.publishMu.Lock()
+	defer rt.publishMu.Unlock()
+
 	sub := rt.bus.Subscribe(filter, rt.cfg.BusBufferSize)
 	jf := activityFilterToJournal(filter)
 	var history []activity.Envelope
@@ -296,24 +309,32 @@ func (rt *Runtime) closeRuntime(ctx context.Context) error {
 	for _, att := range rt.servers {
 		atts = append(atts, att)
 	}
-	turnIDs := make([]string, 0, len(rt.turns))
-	for tid := range rt.turns {
-		turnIDs = append(turnIDs, tid)
-	}
 	rt.servers = make(map[string]*attachedServer)
 	rt.serversByKey = make(map[proc.ServerKey]*attachedServer)
 	rt.mu.Unlock()
 
+	// Drain any handleApprovalRequest holding publishMu before failing pending
+	// tickets; subsequent requests see rt.closed == true and refuse to register.
+	rt.publishMu.Lock()
+	rt.mu.Lock()
+	turnIDs := make([]string, 0, len(rt.turns))
+	for tid := range rt.turns {
+		turnIDs = append(turnIDs, tid)
+	}
+	rt.mu.Unlock()
 	for _, tid := range turnIDs {
 		rt.approvals.FailTurn(tid, approval.ErrTurnCancelled)
 	}
 	for _, att := range atts {
 		rt.approvals.FailServer(att.srv.ID(), approval.ErrServerLost)
 	}
+	rt.publishMu.Unlock()
+
 	var firstErr error
 	if err := rt.pool.StopAll(ctx); err != nil && firstErr == nil {
 		firstErr = err
 	}
+	rt.startWG.Wait()
 	for _, att := range atts {
 		if err := ignoreClosed(att.client.Close()); err != nil && firstErr == nil {
 			firstErr = err

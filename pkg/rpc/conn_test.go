@@ -368,3 +368,252 @@ func TestWriteQueueFullAndMissingRequestHandler(t *testing.T) {
 		t.Fatal("timed out waiting for -32601 method not found response")
 	}
 }
+
+func TestOnNotificationCallAndOrderingNoDeadlock(t *testing.T) {
+	clientRW, peerRW := newPipePair()
+	defer func() { _ = peerRW.Close() }()
+
+	var conn *rpc.Conn
+	var orderMu sync.Mutex
+	var order []string
+	doneCalls := make(chan error, 3)
+
+	conn = rpc.NewConn(clientRW, rpc.ConnOptions{
+		OnNotification: func(n rpc.IncomingNotification) {
+			orderMu.Lock()
+			order = append(order, n.Method)
+			orderMu.Unlock()
+			var res map[string]bool
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			doneCalls <- conn.Call(ctx, "ack/"+n.Method, nil, &res)
+		},
+	})
+	defer func() { _ = conn.Close() }()
+
+	go func() {
+		sc := bufio.NewScanner(peerRW)
+		for sc.Scan() {
+			var req struct {
+				ID rpc.ID `json:"id"`
+			}
+			_ = json.Unmarshal(sc.Bytes(), &req)
+			if req.ID.Kind != rpc.IDNone {
+				_, _ = fmt.Fprintf(peerRW, `{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}`+"\n", req.ID.String())
+			}
+		}
+	}()
+
+	_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"n/1"}`+"\n"+
+		`{"jsonrpc":"2.0","method":"n/2"}`+"\n"+
+		`{"jsonrpc":"2.0","method":"n/3"}`+"\n")
+
+	for range 3 {
+		select {
+		case err := <-doneCalls:
+			if err != nil {
+				t.Fatalf("Call inside OnNotification failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("deadlock or timeout calling Conn.Call inside OnNotification")
+		}
+	}
+
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	if strings.Join(order, ",") != "n/1,n/2,n/3" {
+		t.Fatalf("notification order = %v, want [n/1 n/2 n/3]", order)
+	}
+}
+
+func TestCloseInsideCallbacksDoesNotDeadlock(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(connPtr **rpc.Conn, closedFromCB chan error) rpc.ConnOptions
+		fire  func(peerRW io.ReadWriteCloser, conn *rpc.Conn)
+	}{
+		{
+			name: "OnRequest",
+			setup: func(connPtr **rpc.Conn, closedFromCB chan error) rpc.ConnOptions {
+				return rpc.ConnOptions{
+					OnRequest: func(_ context.Context, _ rpc.IncomingRequest) (any, *rpc.RPCError) {
+						closedFromCB <- (*connPtr).Close()
+						return map[string]bool{"ok": true}, nil
+					},
+				}
+			},
+			fire: func(peerRW io.ReadWriteCloser, _ *rpc.Conn) {
+				_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","id":1,"method":"req/close"}`+"\n")
+			},
+		},
+		{
+			name: "OnNotification",
+			setup: func(connPtr **rpc.Conn, closedFromCB chan error) rpc.ConnOptions {
+				return rpc.ConnOptions{
+					OnNotification: func(_ rpc.IncomingNotification) {
+						closedFromCB <- (*connPtr).Close()
+					},
+				}
+			},
+			fire: func(peerRW io.ReadWriteCloser, _ *rpc.Conn) {
+				_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"notif/close"}`+"\n")
+			},
+		},
+		{
+			name: "OnFrame_inbound",
+			setup: func(connPtr **rpc.Conn, closedFromCB chan error) rpc.ConnOptions {
+				return rpc.ConnOptions{
+					OnFrame: func(_ rpc.Direction, _ json.RawMessage) {
+						closedFromCB <- (*connPtr).Close()
+					},
+				}
+			},
+			fire: func(peerRW io.ReadWriteCloser, _ *rpc.Conn) {
+				_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"frame/close"}`+"\n")
+			},
+		},
+		{
+			name: "OnFrame_outbound",
+			setup: func(connPtr **rpc.Conn, closedFromCB chan error) rpc.ConnOptions {
+				return rpc.ConnOptions{
+					OnFrame: func(dir rpc.Direction, _ json.RawMessage) {
+						if dir == rpc.ClientToServer {
+							closedFromCB <- (*connPtr).Close()
+						}
+					},
+				}
+			},
+			fire: func(peerRW io.ReadWriteCloser, conn *rpc.Conn) {
+				go func() { _, _ = io.Copy(io.Discard, peerRW) }()
+				_ = conn.Notify(context.Background(), "out/close", nil)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clientRW, peerRW := newPipePair()
+			defer func() { _ = peerRW.Close() }()
+
+			closedFromCB := make(chan error, 1)
+			var conn *rpc.Conn
+			conn = rpc.NewConn(clientRW, tc.setup(&conn, closedFromCB))
+			defer func() { _ = conn.Close() }()
+
+			tc.fire(peerRW, conn)
+
+			select {
+			case err := <-closedFromCB:
+				if err != nil {
+					t.Fatalf("Close inside %s returned error: %v", tc.name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("deadlock calling Conn.Close inside %s", tc.name)
+			}
+
+			// External Close must wait cleanly for all worker goroutines (verified by goleak).
+			if err := conn.Close(); err != nil {
+				t.Fatalf("external Close after %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestWriteQueueFullClosesConnOnDroppedErrorResponse(t *testing.T) {
+	cases := []struct {
+		name      string
+		onRequest rpc.RequestHandler
+		trigger   func(t *testing.T, peerRW io.ReadWriteCloser)
+	}{
+		{
+			name:      "unsupported_inbound_request",
+			onRequest: nil,
+			trigger: func(t *testing.T, peerRW io.ReadWriteCloser) {
+				t.Helper()
+				_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","id":77,"method":"unsupported/method"}`+"\n")
+			},
+		},
+		{
+			name: "inbound_queue_overflow",
+			onRequest: func(ctx context.Context, _ rpc.IncomingRequest) (any, *rpc.RPCError) {
+				<-ctx.Done()
+				return nil, nil
+			},
+			trigger: func(t *testing.T, peerRW io.ReadWriteCloser) {
+				t.Helper()
+				// Worker takes #1, queue(1) takes #2, #3 overflows inbound queue and tries to send -32603.
+				_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","id":1,"method":"r1"}`+"\n"+
+					`{"jsonrpc":"2.0","id":2,"method":"r2"}`+"\n"+
+					`{"jsonrpc":"2.0","id":3,"method":"r3"}`+"\n")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawClientRW, peerRW := newPipePair()
+			defer func() { _ = peerRW.Close() }()
+
+			clientRW := &blockingWriteRWC{
+				ReadWriteCloser: rawClientRW,
+				writeStarted:    make(chan struct{}),
+				releaseWrite:    make(chan struct{}),
+			}
+			conn := rpc.NewConn(clientRW, rpc.ConnOptions{
+				InboundQueueSize: 1,
+				InboundWorkers:   1,
+				WriteQueueSize:   1,
+				OnRequest:        tc.onRequest,
+			})
+			defer func() {
+				clientRW.release()
+				_ = conn.Close()
+			}()
+
+			// Block writeLoop inside Write, then fill the 1-slot writeCh deterministically.
+			nCtx, nCancel := context.WithCancel(context.Background())
+			var notifyWG sync.WaitGroup
+			defer func() {
+				nCancel()
+				notifyWG.Wait()
+			}()
+			notifyWG.Add(1)
+			go func() {
+				defer notifyWG.Done()
+				_ = conn.Notify(nCtx, "block-write", nil)
+			}()
+			select {
+			case <-clientRW.writeStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for writeLoop to block")
+			}
+			errs := make(chan error, 2)
+			for _, method := range []string{"fill-queue", "probe"} {
+				notifyWG.Add(1)
+				go func(m string) {
+					defer notifyWG.Done()
+					errs <- conn.Notify(nCtx, m, nil)
+				}(method)
+			}
+			select {
+			case err := <-errs:
+				if !errors.Is(err, rpc.ErrWriteQueueFull) {
+					t.Fatalf("expected ErrWriteQueueFull, got %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for ErrWriteQueueFull")
+			}
+
+			tc.trigger(t, peerRW)
+
+			select {
+			case <-conn.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("expected Conn to close when error response could not be queued")
+			}
+			if !errors.Is(conn.Err(), rpc.ErrWriteQueueFull) {
+				t.Fatalf("conn.Err() = %v, want ErrWriteQueueFull", conn.Err())
+			}
+		})
+	}
+}

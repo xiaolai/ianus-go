@@ -244,12 +244,22 @@ func checkIsolatedLayoutNoSymlinks(base, profileDir string, p Provider) error {
 }
 
 func ensureIsolatedDirs(base, profileDir string, p Provider) (isolatedLayout, error) {
+	layout, _, err := ensureIsolatedDirsTracked(base, profileDir, p)
+	return layout, err
+}
+
+// ensureIsolatedDirsTracked creates the isolated 0o700 directory tree and
+// returns every directory created by this call in creation order. On error it
+// rolls back the newly created directories in reverse order via os.Remove.
+func ensureIsolatedDirsTracked(base, profileDir string, p Provider) (isolatedLayout, []string, error) {
 	layout, err := computeIsolatedLayout(profileDir, p)
 	if err != nil {
-		return isolatedLayout{}, err
+		return isolatedLayout{}, nil, err
 	}
-	if err := ensureDirTreeNoFollow(base, profileDir); err != nil {
-		return isolatedLayout{}, err
+	var created []string
+	if err := ensureDirTreeNoFollowTracked(base, profileDir, &created); err != nil {
+		removeCreatedDirs(created)
+		return isolatedLayout{}, nil, err
 	}
 	for _, dir := range []string{
 		layout.vendorHome,
@@ -261,14 +271,25 @@ func ensureIsolatedDirs(base, profileDir string, p Provider) (isolatedLayout, er
 		layout.xdgState,
 		layout.tmpDir,
 	} {
-		if err := ensureDirNoFollow(dir); err != nil {
-			return isolatedLayout{}, err
+		made, err := ensureDirNoFollowTracked(dir)
+		if made {
+			created = append(created, dir)
+		}
+		if err != nil {
+			removeCreatedDirs(created)
+			return isolatedLayout{}, nil, err
 		}
 	}
-	return layout, nil
+	return layout, created, nil
 }
 
-func ensureDirTreeNoFollow(base, target string) error {
+func removeCreatedDirs(dirs []string) {
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Remove(dirs[i])
+	}
+}
+
+func ensureDirTreeNoFollowTracked(base, target string, created *[]string) error {
 	curBase := base
 	rel, err := filepath.Rel(curBase, target)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -282,7 +303,11 @@ func ensureDirTreeNoFollow(base, target string) error {
 		}
 	}
 	if rel == "." {
-		return ensureDirNoFollow(target)
+		made, err := ensureDirNoFollowTracked(target)
+		if made {
+			*created = append(*created, target)
+		}
+		return err
 	}
 	// If curBase already exists (e.g., /private/tmp or HomeRoot), verify it
 	// without chmodding shared parents; create missing segments with 0o700.
@@ -298,30 +323,31 @@ func ensureDirTreeNoFollow(base, target string) error {
 		if err := verifyDirNoFollow(parent); err != nil {
 			return err
 		}
-		pRel, err := filepath.Rel(parent, curBase)
-		if err != nil {
-			return fmt.Errorf("account: rel %q from %q: %w", curBase, parent, err)
-		}
-		pCur := parent
-		for _, seg := range strings.Split(pRel, string(filepath.Separator)) {
-			if seg == "" || seg == "." {
-				continue
-			}
-			pCur = filepath.Join(pCur, seg)
-			if err := ensureDirNoFollow(pCur); err != nil {
-				return err
-			}
+		if err := ensureSegmentsTracked(parent, curBase, created); err != nil {
+			return err
 		}
 	} else {
 		return fmt.Errorf("account: lstat %q: %w", curBase, statErr)
 	}
-	cur := curBase
+	return ensureSegmentsTracked(curBase, target, created)
+}
+
+func ensureSegmentsTracked(parent, target string, created *[]string) error {
+	rel, err := filepath.Rel(parent, target)
+	if err != nil {
+		return fmt.Errorf("account: rel %q from %q: %w", target, parent, err)
+	}
+	cur := parent
 	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
 		if seg == "" || seg == "." {
 			continue
 		}
 		cur = filepath.Join(cur, seg)
-		if err := ensureDirNoFollow(cur); err != nil {
+		made, err := ensureDirNoFollowTracked(cur)
+		if made {
+			*created = append(*created, cur)
+		}
+		if err != nil {
 			return err
 		}
 	}

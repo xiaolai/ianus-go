@@ -264,6 +264,7 @@ var (
 	ErrUnsupported         = errors.New("dialect: unsupported operation")
 	ErrProtocol            = errors.New("dialect: protocol error")
 	ErrTurnInProgress      = errors.New("dialect: turn already in progress")
+	ErrTurnNotFound        = errors.New("dialect: turn not found")
 	ErrClientClosed        = errors.New("dialect: client closed")
 )
 

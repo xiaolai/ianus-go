@@ -1,11 +1,14 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"strconv"
 	"sync"
 )
 
@@ -45,13 +48,15 @@ type Conn struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	writeCh  chan writeItem
-	reqQueue chan inboundTask
+	writeCh    chan writeItem
+	reqQueue   chan inboundTask
+	notifQueue chan IncomingNotification
 
 	mu         sync.Mutex
 	closing    bool
 	nextID     int64
 	inFlight   map[CorrelationKey]*pendingCall
+	workerGIDs map[uint64]struct{}
 	termErr    error
 	rwCloseErr error
 }
@@ -77,14 +82,18 @@ func NewConn(rw io.ReadWriteCloser, opts ConnOptions) *Conn {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Conn{
-		rw:       rw,
-		opts:     opts,
-		ctx:      ctx,
-		cancel:   cancel,
-		closedCh: make(chan struct{}),
-		writeCh:  make(chan writeItem, opts.WriteQueueSize),
-		reqQueue: make(chan inboundTask, opts.InboundQueueSize),
-		inFlight: make(map[CorrelationKey]*pendingCall),
+		rw:         rw,
+		opts:       opts,
+		ctx:        ctx,
+		cancel:     cancel,
+		closedCh:   make(chan struct{}),
+		writeCh:    make(chan writeItem, opts.WriteQueueSize),
+		reqQueue:   make(chan inboundTask, opts.InboundQueueSize),
+		inFlight:   make(map[CorrelationKey]*pendingCall),
+		workerGIDs: make(map[uint64]struct{}),
+	}
+	if opts.OnNotification != nil {
+		c.notifQueue = make(chan IncomingNotification, opts.InboundQueueSize)
 	}
 
 	if rw == nil {
@@ -93,10 +102,17 @@ func NewConn(rw io.ReadWriteCloser, opts ConnOptions) *Conn {
 	}
 
 	c.framer = NewFramer(rw, opts.MaxFrameBytes, opts.MaxJSONDepth)
-	c.wg.Add(2 + opts.InboundWorkers)
+	workers := 2 + opts.InboundWorkers
+	if opts.OnNotification != nil {
+		workers++
+	}
+	c.wg.Add(workers)
 	go c.writeLoop()
 	for range opts.InboundWorkers {
 		go c.inboundWorker()
+	}
+	if opts.OnNotification != nil {
+		go c.notifWorker()
 	}
 	go c.readLoop()
 	return c
@@ -230,14 +246,67 @@ func (c *Conn) Err() error {
 }
 
 // Close shuts down the connection idempotently, unblocks all pending calls with
-// ErrConnClosed, closes the underlying stream, and waits for internal workers.
+// ErrConnClosed, closes the underlying stream, and waits for internal workers
+// when called from outside a Conn worker/callback goroutine.
 func (c *Conn) Close() error {
 	c.shutdown(ErrConnClosed, true)
-	c.wg.Wait()
+	if !c.isWorkerGoroutine() {
+		c.wg.Wait()
+	}
 	c.mu.Lock()
 	err := c.rwCloseErr
 	c.mu.Unlock()
 	return err
+}
+
+func (c *Conn) registerWorker() uint64 {
+	gid, ok := currentGoroutineID()
+	if ok {
+		c.mu.Lock()
+		c.workerGIDs[gid] = struct{}{}
+		c.mu.Unlock()
+	}
+	return gid
+}
+
+func (c *Conn) unregisterWorker(gid uint64) {
+	if gid != 0 {
+		c.mu.Lock()
+		delete(c.workerGIDs, gid)
+		c.mu.Unlock()
+	}
+	c.wg.Done()
+}
+
+func (c *Conn) isWorkerGoroutine() bool {
+	gid, ok := currentGoroutineID()
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	_, exists := c.workerGIDs[gid]
+	c.mu.Unlock()
+	return exists
+}
+
+func currentGoroutineID() (uint64, bool) {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	line := buf[:n]
+	if !bytes.HasPrefix(line, []byte(prefix)) {
+		return 0, false
+	}
+	rest := line[len(prefix):]
+	sp := bytes.IndexByte(rest, ' ')
+	if sp <= 0 {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(string(rest[:sp]), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
 }
 
 func (c *Conn) shutdown(termErr error, closeRW bool) {

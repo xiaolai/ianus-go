@@ -8,7 +8,8 @@ import (
 )
 
 func (c *Conn) readLoop() {
-	defer c.wg.Done()
+	gid := c.registerWorker()
+	defer c.unregisterWorker(gid)
 	for {
 		raw, err := c.framer.ReadFrame()
 		if err != nil {
@@ -24,6 +25,11 @@ func (c *Conn) readLoop() {
 			cp := make([]byte, len(raw))
 			copy(cp, raw)
 			c.opts.OnFrame(ServerToClient, cp)
+			select {
+			case <-c.closedCh:
+				return
+			default:
+			}
 		}
 
 		parsed, perr := classifyFrame(raw, c.opts.CodecMode)
@@ -39,12 +45,24 @@ func (c *Conn) readLoop() {
 			c.handleRequest(parsed, raw)
 		case frameNotification:
 			if c.opts.OnNotification != nil {
-				c.opts.OnNotification(IncomingNotification{
+				notif := IncomingNotification{
 					Method: parsed.method,
 					Params: parsed.params,
 					Raw:    raw,
-				})
+				}
+				select {
+				case c.notifQueue <- notif:
+				case <-c.closedCh:
+					return
+				default:
+					c.reportMalformed(ErrInboundQueueFull, raw)
+				}
 			}
+		}
+		select {
+		case <-c.closedCh:
+			return
+		default:
 		}
 	}
 }
@@ -130,13 +148,37 @@ func (c *Conn) sendErrorResponseNonBlocking(id ID, rpcErr *RPCError) {
 		Error:   rpcErr,
 	})
 	if err != nil {
+		c.shutdown(err, true)
 		return
 	}
-	_ = c.enqueueWrite(writeItem{data: payload, done: make(chan error, 1)})
+	if err := c.enqueueWrite(writeItem{data: payload, done: make(chan error, 1)}); err != nil {
+		if !errors.Is(err, ErrConnClosed) {
+			c.shutdown(err, true)
+		}
+	}
+}
+
+func (c *Conn) notifWorker() {
+	gid := c.registerWorker()
+	defer c.unregisterWorker(gid)
+	for {
+		select {
+		case <-c.closedCh:
+			return
+		case n := <-c.notifQueue:
+			select {
+			case <-c.closedCh:
+				return
+			default:
+			}
+			c.opts.OnNotification(n)
+		}
+	}
 }
 
 func (c *Conn) inboundWorker() {
-	defer c.wg.Done()
+	gid := c.registerWorker()
+	defer c.unregisterWorker(gid)
 	for {
 		select {
 		case <-c.closedCh:
@@ -172,7 +214,8 @@ func (c *Conn) inboundWorker() {
 }
 
 func (c *Conn) writeLoop() {
-	defer c.wg.Done()
+	gid := c.registerWorker()
+	defer c.unregisterWorker(gid)
 	for {
 		select {
 		case <-c.closedCh:

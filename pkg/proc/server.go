@@ -24,27 +24,29 @@ const (
 )
 
 type serverOptions struct {
-	serverID  string
-	key       ServerKey
-	spec      LaunchSpec
-	killGrace time.Duration
-	stderrCap int
-	clock     state.Clock
-	redactor  *activity.Redactor
-	redactFn  RedactFunc
-	onStderr  func(serverID, redactedLine string)
-	onExit    func(s *Server, info ExitInfo)
+	serverID      string
+	key           ServerKey
+	spec          LaunchSpec
+	killGrace     time.Duration
+	stderrCap     int
+	clock         state.Clock
+	redactor      *activity.Redactor
+	redactFn      RedactFunc
+	onStderr      func(serverID, redactedLine string)
+	onExit        func(s *Server, info ExitInfo)
+	reapKillGroup func(pgid int, deadline time.Time, alreadySignaled bool, ctx context.Context)
 }
 
 // Server wraps a single warm long-lived subprocess and its process group.
 type Server struct {
-	id        string
-	key       ServerKey
-	ident     ProcessIdentity
-	startedAt time.Time
-	killGrace time.Duration
-	clock     state.Clock
-	onExit    func(s *Server, info ExitInfo)
+	id            string
+	key           ServerKey
+	ident         ProcessIdentity
+	startedAt     time.Time
+	killGrace     time.Duration
+	clock         state.Clock
+	onExit        func(s *Server, info ExitInfo)
+	reapKillGroup func(pgid int, deadline time.Time, alreadySignaled bool, ctx context.Context)
 
 	cmd     *exec.Cmd
 	stdinW  *os.File
@@ -52,15 +54,17 @@ type Server struct {
 	stderrR *os.File
 	ring    *RingBuffer
 
-	stdinOnce  sync.Once
-	stdoutOnce sync.Once
-	stderrOnce sync.Once
-	closeOnce  sync.Once
+	stdinOnce        sync.Once
+	stdoutOnce       sync.Once
+	stderrOnce       sync.Once
+	closeOnce        sync.Once
+	groupCleanupOnce sync.Once
 
-	leaderExited  chan struct{}
-	stderrDone    chan struct{}
-	done          chan ExitInfo
-	closeFinished chan struct{}
+	leaderExited   chan struct{}
+	stderrDone     chan struct{}
+	exitReconciled chan struct{}
+	done           chan ExitInfo
+	closeFinished  chan struct{}
 
 	closing atomic.Bool
 
@@ -123,26 +127,32 @@ func startServer(ctx context.Context, opts serverOptions) (*Server, error) {
 	if grace <= 0 {
 		grace = DefaultKillGrace
 	}
+	reapKill := opts.reapKillGroup
+	if reapKill == nil {
+		reapKill = reapAndKillGroup
+	}
 	now := nowFromClock(opts.clock)
 
 	s := &Server{
-		id:            opts.serverID,
-		key:           opts.key,
-		ident:         ProcessIdentity{PID: pid, PGID: pid, OSStartTime: startTime},
-		startedAt:     now,
-		killGrace:     grace,
-		clock:         opts.clock,
-		onExit:        opts.onExit,
-		cmd:           cmd,
-		stdinW:        stdinW,
-		stdoutR:       stdoutR,
-		stderrR:       stderrR,
-		ring:          NewRingBuffer(opts.stderrCap),
-		leaderExited:  make(chan struct{}),
-		stderrDone:    make(chan struct{}),
-		done:          make(chan ExitInfo, 1),
-		closeFinished: make(chan struct{}),
-		st:            state.ServerStarting,
+		id:             opts.serverID,
+		key:            opts.key,
+		ident:          ProcessIdentity{PID: pid, PGID: pid, OSStartTime: startTime},
+		startedAt:      now,
+		killGrace:      grace,
+		clock:          opts.clock,
+		onExit:         opts.onExit,
+		reapKillGroup:  reapKill,
+		cmd:            cmd,
+		stdinW:         stdinW,
+		stdoutR:        stdoutR,
+		stderrR:        stderrR,
+		ring:           NewRingBuffer(opts.stderrCap),
+		leaderExited:   make(chan struct{}),
+		stderrDone:     make(chan struct{}),
+		exitReconciled: make(chan struct{}),
+		done:           make(chan ExitInfo, 1),
+		closeFinished:  make(chan struct{}),
+		st:             state.ServerStarting,
 	}
 
 	go func() {
@@ -175,13 +185,14 @@ func (s *Server) waitLoop() {
 	// If leader crashed unexpectedly, clean up any orphaned grandchildren in -pgid
 	// so they neither linger nor keep stderr/stdout pipes open.
 	if !s.closing.Load() {
-		reapAndKillGroup(s.ident.PGID, time.Now().Add(crashCleanupGrace), false, context.Background())
+		s.cleanupGroup(time.Now().Add(crashCleanupGrace), false, context.Background())
 	}
 
 	s.waitStderrDrain()
 	if s.onExit != nil {
 		s.onExit(s, info)
 	}
+	close(s.exitReconciled)
 	s.done <- info
 	close(s.done)
 }
@@ -265,13 +276,21 @@ func (s *Server) Close(ctx context.Context) error {
 
 		// Reap and terminate any surviving grandchildren in -pgid (e.g., leader
 		// exited on SIGTERM while a grandchild trapped/ignored SIGTERM).
-		reapAndKillGroup(s.ident.PGID, deadline, alreadySignaled, ctx)
+		// Shared sync.Once ensures Close never signals a group already cleaned
+		// up by waitLoop after a crash (guarding against OS PGID reuse).
+		s.cleanupGroup(deadline, alreadySignaled, ctx)
 		<-s.done
 		s.closeStdoutR()
 	})
 
 	<-s.closeFinished
 	return nil
+}
+
+func (s *Server) cleanupGroup(deadline time.Time, alreadySignaled bool, ctx context.Context) {
+	s.groupCleanupOnce.Do(func() {
+		s.reapKillGroup(s.ident.PGID, deadline, alreadySignaled, ctx)
+	})
 }
 
 func reapAndKillGroup(pgid int, deadline time.Time, alreadySignaled bool, ctx context.Context) {

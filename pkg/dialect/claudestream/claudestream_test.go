@@ -188,7 +188,7 @@ func TestGoldenSessionReplayUIInvalidateBeforeInitAndInterrupt(t *testing.T) {
 	if !strings.Contains(denyLine, `"behavior":"deny"`) || !strings.Contains(denyLine, `"Hermetic deny"`) {
 		t.Fatalf("unexpected deny response: %s", denyLine)
 	}
-	if err := sc.CancelTurn(ctx, nativeID, "t-1"); err != nil {
+	if err := sc.CancelTurn(ctx, nativeID, ""); err != nil {
 		t.Fatalf("CancelTurn: %v", err)
 	}
 	if firstOut.Load() != 1 {

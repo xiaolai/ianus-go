@@ -298,3 +298,107 @@ func TestRegisterOverlapTxAndConcurrent(t *testing.T) {
 		t.Fatalf("expected ErrPathOverlap against native dir, got %v", err)
 	}
 }
+
+func TestRegisterIsolatedDirFailureRollsBackAndAllowsRetry(t *testing.T) {
+	ctx := context.Background()
+	_, adapter := openTestStore(t)
+	homeRoot := t.TempDir()
+	mgr := account.NewManager(account.Config{HomeRoot: homeRoot, GOOS: "darwin"}, adapter, nil)
+
+	// Case 1: regular file blocks required "home" subdir.
+	profileDir := filepath.Join(homeRoot, "acct-blocked")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatalf("mkdir profileDir: %v", err)
+	}
+	blocker := filepath.Join(profileDir, "home")
+	if err := os.WriteFile(blocker, []byte("block"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	req := account.RegisterRequest{
+		AccountID:  "acct-blocked",
+		Provider:   account.ProviderCodex,
+		Mode:       state.IsolationIsolated,
+		ProfileDir: profileDir,
+		AuthState:  state.AuthLoggedIn,
+	}
+	if _, err := mgr.Register(ctx, req); !errors.Is(err, account.ErrInvalidInput) {
+		t.Fatalf("register with blocking file err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := adapter.GetAccount(ctx, req.AccountID); !errors.Is(err, journal.ErrNotFound) {
+		t.Fatalf("account must not persist on dir failure, got err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(profileDir, "codex_home")); !os.IsNotExist(err) {
+		t.Fatalf("created sibling codex_home must be rolled back, err=%v", err)
+	}
+	if _, err := os.Lstat(blocker); err != nil {
+		t.Fatalf("pre-existing blocking file must remain intact: %v", err)
+	}
+
+	// Removing the blocker allows a clean retry without self-overlap.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatalf("remove blocker: %v", err)
+	}
+	acct, err := mgr.Register(ctx, req)
+	if err != nil {
+		t.Fatalf("retry register after removing blocker: %v", err)
+	}
+	if _, err := adapter.GetAccount(ctx, acct.AccountID); err != nil {
+		t.Fatalf("persisted account missing after retry: %v", err)
+	}
+	for _, sub := range []string{"codex_home", "home", "xdg/config", "xdg/data", "xdg/cache", "xdg/state", "tmp"} {
+		fi, err := os.Lstat(filepath.Join(profileDir, sub))
+		if err != nil {
+			t.Fatalf("expected dir %s: %v", sub, err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("dir %s perm = %o, want 0700", sub, fi.Mode().Perm())
+		}
+	}
+
+	// Case 2: duplicate account_id with fresh non-overlapping dir cleans up newly created dirs.
+	dupDir := filepath.Join(homeRoot, "acct-dup-dir")
+	if _, err := mgr.Register(ctx, account.RegisterRequest{
+		AccountID:  req.AccountID,
+		Provider:   account.ProviderCodex,
+		Mode:       state.IsolationIsolated,
+		ProfileDir: dupDir,
+		AuthState:  state.AuthLoggedIn,
+	}); !errors.Is(err, journal.ErrConflict) {
+		t.Fatalf("duplicate account_id err = %v, want ErrConflict", err)
+	}
+	if _, err := os.Lstat(dupDir); !os.IsNotExist(err) {
+		t.Fatalf("newly created dupDir must be removed on commit failure, err=%v", err)
+	}
+
+	// Case 3: read-only HomeRoot refuses mkdir (non-root) without persisting row.
+	if os.Geteuid() != 0 {
+		roRoot := filepath.Join(t.TempDir(), "ro-root")
+		if err := os.MkdirAll(roRoot, 0o700); err != nil {
+			t.Fatalf("mkdir roRoot: %v", err)
+		}
+		if err := os.Chmod(roRoot, 0o500); err != nil { //nolint:gosec // G302: test read-only parent failure
+			t.Fatalf("chmod roRoot 0500: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roRoot, 0o700) }) //nolint:gosec // G302: restore perms for TempDir cleanup
+
+		roMgr := account.NewManager(account.Config{HomeRoot: roRoot, GOOS: "darwin"}, adapter, nil)
+		roReq := account.RegisterRequest{
+			AccountID: "acct-ro",
+			Provider:  account.ProviderCodex,
+			Mode:      state.IsolationIsolated,
+			AuthState: state.AuthLoggedIn,
+		}
+		if _, err := roMgr.Register(ctx, roReq); err == nil {
+			t.Fatalf("expected error registering under read-only HomeRoot")
+		}
+		if _, err := adapter.GetAccount(ctx, roReq.AccountID); !errors.Is(err, journal.ErrNotFound) {
+			t.Fatalf("account must not persist on read-only HomeRoot failure, got err=%v", err)
+		}
+		if err := os.Chmod(roRoot, 0o700); err != nil { //nolint:gosec // G302: restore writable 0700 directory perm for retry
+			t.Fatalf("restore roRoot 0700: %v", err)
+		}
+		if _, err := roMgr.Register(ctx, roReq); err != nil {
+			t.Fatalf("retry register after restoring roRoot perms: %v", err)
+		}
+	}
+}

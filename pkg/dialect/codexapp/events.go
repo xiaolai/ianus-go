@@ -19,12 +19,21 @@ func (c *Client) handleNotification(n rpc.IncomingNotification) {
 			return
 		}
 		c.mu.Lock()
-		if pt, ok := c.activeTurns[p.ThreadID]; ok && pt.nativeTurnID == "" && p.Turn.ID != "" {
-			pt.nativeTurnID = p.Turn.ID
+		if p.Turn.ID != "" && c.isAbandonedOrCompletedLocked(p.ThreadID, p.Turn.ID) {
+			c.mu.Unlock()
+			return
+		}
+		pt := c.activeTurns[p.ThreadID]
+		sid, tid := c.sessionAndTurnLocked(p.ThreadID)
+		var matched *deferredCompletion
+		if pt != nil && !pt.done && pt.nativeTurnID == "" && p.Turn.ID != "" {
+			matched = c.bindNativeTurnLocked(p.ThreadID, pt, p.Turn.ID)
 		}
 		c.mu.Unlock()
-		sid, tid := c.sessionAndTurn(p.ThreadID)
 		c.emitter.Event(activity.LevelL0, activity.KindTurnStarted, sid, tid, n.Params, n.Raw)
+		if matched != nil {
+			c.emitAndFinish(pt, sid, tid, *matched)
+		}
 
 	case "turn/completed":
 		var p turnEventParams
@@ -32,7 +41,6 @@ func (c *Client) handleNotification(n rpc.IncomingNotification) {
 			c.emitter.ProtocolErr("", "", fmt.Errorf("codexapp turn/completed: %w", err), n.Raw)
 			return
 		}
-		sid, tid := c.sessionAndTurn(p.ThreadID)
 		status := mapTurnStatus(p.Turn.Status)
 		res := dialect.TurnResult{Status: status}
 		if p.Turn.Error != nil {
@@ -45,8 +53,7 @@ func (c *Client) handleNotification(n rpc.IncomingNotification) {
 		case "cancelled":
 			kind = activity.KindTurnCancelled
 		}
-		c.emitter.Event(activity.LevelL0, kind, sid, tid, n.Params, n.Raw)
-		c.completeTurn(p.ThreadID, p.Turn.ID, res)
+		c.completeTurn(p.ThreadID, p.Turn.ID, res, kind, n.Params, n.Raw)
 
 	case "turn/plan/updated", "item/plan/delta":
 		var p deltaEventParams

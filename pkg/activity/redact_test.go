@@ -206,3 +206,98 @@ func FuzzRedactText(f *testing.F) {
 		}
 	})
 }
+
+func TestRedactJSONStructuralAndTextFallback(t *testing.T) {
+	r := activity.NewRedactor("dyn-secret-xyz")
+
+	// Exact reproduction of Audit Finding #1: closing quote around JSON key.
+	in := json.RawMessage(`{"access_token":"opaqueCredential123"}`)
+	got := r.RedactJSON(in)
+	if !json.Valid(got) {
+		t.Fatalf("RedactJSON produced invalid JSON: %s", got)
+	}
+	if strings.Contains(string(got), "opaqueCredential123") {
+		t.Fatalf("access_token leaked in %s", got)
+	}
+	if !strings.Contains(string(got), `"access_token":"[REDACTED]"`) {
+		t.Fatalf("expected redacted access_token field, got %s", got)
+	}
+
+	// Nested objects, arrays, non-string values under sensitive keys, and non-secret siblings.
+	nested := json.RawMessage(`{
+		"keep": "hello world",
+		"token_count": 42,
+		"nested": {
+			"X-API-Key": "secret-header-key",
+			"items": [
+				{"password": "pw1", "label": "ok"},
+				{"lgm_custom": "lgmval", "token": {"raw": "nested-tok", "nums": [1, 2]}}
+			],
+			"refresh_token": 98765,
+			"session_id": null
+		}
+	}`)
+	gotNested := r.RedactJSON(nested)
+	if !json.Valid(gotNested) {
+		t.Fatalf("nested RedactJSON produced invalid JSON: %s", gotNested)
+	}
+	for _, leak := range []string{"secret-header-key", "pw1", "lgmval", "nested-tok", "98765"} {
+		if strings.Contains(string(gotNested), leak) {
+			t.Fatalf("nested RedactJSON leaked %q in %s", leak, gotNested)
+		}
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(gotNested, &parsed); err != nil {
+		t.Fatalf("unmarshal nested output: %v", err)
+	}
+	if parsed["keep"] != "hello world" {
+		t.Fatalf("non-secret string altered: %v", parsed["keep"])
+	}
+	if num, ok := parsed["token_count"].(float64); !ok || num != 42 {
+		t.Fatalf("non-secret token_count altered: %v", parsed["token_count"])
+	}
+	if twice := r.RedactJSON(gotNested); string(twice) != string(gotNested) {
+		t.Fatalf("RedactJSON not idempotent:\n once=%s\ntwice=%s", gotNested, twice)
+	}
+
+	// Text regex fallback on quoted JSON key-value in RedactText and malformed JSON.
+	for _, txt := range []string{
+		`{"access_token":"opaqueCredential123"}`,
+		`{"ok":true} {"access_token":"opaqueCredential123"}`,
+		`truncated {"api_key":"opaqueKey456`,
+	} {
+		out := r.RedactText(txt)
+		if strings.Contains(out, "opaqueCredential123") || strings.Contains(out, "opaqueKey456") {
+			t.Fatalf("RedactText fallback leaked secret in %q -> %q", txt, out)
+		}
+		if !strings.Contains(out, activity.RedactedPlaceholder) {
+			t.Fatalf("expected placeholder in %q", out)
+		}
+		if r.RedactText(out) != out {
+			t.Fatalf("RedactText fallback not idempotent for %q", out)
+		}
+	}
+}
+
+func TestSafeDiagnosticLongRegisteredLiteralBeforeTruncation(t *testing.T) {
+	// Audit Finding #2: registered secret longer than scanAheadRunes (256)
+	// straddling maxRunes must be redacted before truncation.
+	longSecret := "opaque_long_prefix_" + strings.Repeat("Z", 320) + "_tail"
+	r := activity.NewRedactor(longSecret)
+
+	input := strings.Repeat("a", 30) + longSecret + " trailing"
+	diag := r.SafeDiagnostic(input, 40)
+	if strings.Contains(diag, "opaque_long") || strings.Contains(diag, "ZZZZ") {
+		t.Fatalf("SafeDiagnostic leaked long registered secret prefix: %q", diag)
+	}
+	if !strings.Contains(diag, "[RED") {
+		t.Fatalf("expected redaction marker in %q", diag)
+	}
+
+	// Verify scan-ahead still covers long regex-matched secrets too.
+	longSK := "sk-" + strings.Repeat("A", 320)
+	diagSK := r.SafeDiagnostic(strings.Repeat("b", 30)+longSK+" end", 40)
+	if strings.Contains(diagSK, "sk-AAA") || strings.Contains(diagSK, "AAAA") {
+		t.Fatalf("SafeDiagnostic leaked long regex secret prefix: %q", diagSK)
+	}
+}
