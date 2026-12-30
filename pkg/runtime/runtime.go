@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,17 +21,18 @@ import (
 
 // Runtime composes all ianus-go subsystems behind one public headless SDK facade.
 type Runtime struct {
-	cfg           Config
-	store         *journal.Store
-	redactor      *activity.Redactor
-	bus           *activity.Bus
-	accounts      *account.Manager
-	approvals     *approval.Router
-	leases        *journalLeaseStore
-	pool          *proc.Pool
-	registry      *dialect.Registry
-	prober        *quota.Prober
-	startupReport journal.ReconcileReport
+	cfg            Config
+	store          *journal.Store
+	redactor       *activity.Redactor
+	bus            *activity.Bus
+	accounts       *account.Manager
+	approvals      *approval.Router
+	leases         *journalLeaseStore
+	pool           *proc.Pool
+	registry       *dialect.Registry
+	prober         *quota.Prober
+	deepSeekClient *http.Client
+	startupReport  journal.ReconcileReport
 
 	accountEnvMu   sync.RWMutex
 	passiveMu      sync.Mutex

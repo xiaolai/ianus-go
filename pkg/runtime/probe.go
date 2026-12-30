@@ -86,11 +86,20 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 		IncludeModels: opts.IncludeModels,
 		UsePlugin:     hasPlugin,
 	}
+	rt.accountEnvMu.RLock()
+	rp, rpErr := rt.accounts.ResolveReadOnly(ctx, acct)
+	rt.accountEnvMu.RUnlock()
+	if rpErr != nil {
+		return quota.Observation{}, fmt.Errorf("runtime: resolve profile for probe: %w", rpErr)
+	}
+	req.Profile = &rp
 	if acct.Mode == state.IsolationNative {
 		req.Env = account.ScrubNativeEnv(os.Environ())
 		if rt.cfg.AgyLockPath != "" && acct.Provider == account.ProviderAgy {
 			req.LockPath = rt.cfg.AgyLockPath
 		}
+	} else {
+		req.Env = append([]string(nil), rp.Env...)
 	}
 
 	probeCtx := context.WithValue(ctx, probeCtxKey{}, probeCtxMeta{
@@ -117,8 +126,18 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 				}
 			}
 		}
+	} else if !hasPlugin {
+		if dsPl, ok := rt.deepSeekPluginForAccount(acct, rp.Env); ok {
+			pCtx, cancel := context.WithTimeout(probeCtx, effectiveProbeTimeout(opts.Timeout, acct.Provider))
+			plObs, plErr := invokeRegisteredPlugin(pCtx, dsPl, req)
+			cancel()
+			obs = mergeDeepSeekObservation(obs, plObs, plErr, rt.sanitizeProbeText)
+		}
 	}
 
+	obs.Mode = acct.Mode
+	obs.TTL = ttl
+	obs.TTLSeconds = int64(ttl / time.Second)
 	obs = rt.sanitizeObservation(obs)
 
 	persistCtx := ctx
@@ -214,7 +233,7 @@ func (rt *Runtime) reduceActiveProbe(
 			// windows, observed_at, stale) and persist only the monotonic cooldown.
 			if !tDec.Applied || !hasExisting || existing.Generation != acct.Generation {
 				if hasExisting && existing.Generation == acct.Generation {
-					return existing, rt.observationFromRecord(existing, acct.Provider, curState.Stale), false
+					return existing, rt.observationFromRecord(existing, acct.Provider, acct.Mode, curState.Stale), false
 				}
 				return journal.AccountProbeRecord{}, obs, false
 			}
@@ -227,7 +246,7 @@ func (rt *Runtime) reduceActiveProbe(
 				rec.CooldownUntil = nil
 			}
 			rec.UpdatedAt = obs.FetchedAt.UTC().UnixNano()
-			return rec, rt.observationFromRecord(rec, acct.Provider, tDec.State.Stale), true
+			return rec, rt.observationFromRecord(rec, acct.Provider, acct.Mode, tDec.State.Stale), true
 		}
 	} else {
 		dec = model.ApplyActiveProbe(curState, reqGen, obsNS, obsOK, hasVal, remBP, lowBP)
@@ -235,7 +254,7 @@ func (rt *Runtime) reduceActiveProbe(
 
 	if !dec.Applied {
 		if hasExisting && existing.Generation == acct.Generation {
-			return existing, rt.observationFromRecord(existing, acct.Provider, curState.Stale), false
+			return existing, rt.observationFromRecord(existing, acct.Provider, acct.Mode, curState.Stale), false
 		}
 		return journal.AccountProbeRecord{}, obs, false
 	}
@@ -287,6 +306,7 @@ func (rt *Runtime) GetQuotaSnapshot(ctx context.Context, accountID string) ([]qu
 	}
 	nowNS := nonNegUint64(rt.now().UTC().UnixNano())
 	provider := account.Provider(acctRec.Provider)
+	mode := state.IsolationMode(acctRec.IsolationMode)
 
 	out := make([]quota.Observation, 0, len(rows))
 	for _, rec := range rows {
@@ -296,7 +316,7 @@ func (rt *Runtime) GetQuotaSnapshot(ctx context.Context, accountID string) ([]qu
 		if fDec.Applied {
 			stale = fDec.State.Stale
 		}
-		out = append(out, rt.observationFromRecord(rec, provider, stale))
+		out = append(out, rt.observationFromRecord(rec, provider, mode, stale))
 	}
 	return out, nil
 }
