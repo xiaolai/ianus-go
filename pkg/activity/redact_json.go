@@ -19,6 +19,7 @@ var sensitiveJSONKeys = map[string]struct{}{
 	"token":                {},
 	"cookie":               {},
 	"session_id":           {},
+	"session_token":        {},
 	"auth_token":           {},
 	"anthropic_auth_token": {},
 	"x_api_key":            {},

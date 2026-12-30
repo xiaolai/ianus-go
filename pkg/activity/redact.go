@@ -22,9 +22,9 @@ const (
 var (
 	authHeaderRe   = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"',;\\]+`)
 	cookieHeaderRe = regexp.MustCompile(`(?i)\b((?:set-)?cookie)(["']?\s*:\s*["']?)([^"'\r\n\\]+)`)
-	kvSecretRe     = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|x[-_]api[-_]key|api[-_]key|apikey|authorization|password|secret|token|cookie|session_id|lgm_[a-z0-9_]*)\b(["']?\s*[:=]\s*["']?)(\[REDACTED\]|[^"'&\s\\,;]+)`)
-	// Covers JSON-escaped delimiters (\u0026 = '&', \u003f = '?') and common token prefixes.
-	prefixedTokenRe = regexp.MustCompile(`(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|lgm_[A-Za-z0-9_-]+)`)
+	kvSecretRe     = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|x[-_]api[-_]key|api[-_]key|apikey|authorization|password|secret|token|cookie|session_id|session_token|lgm_[a-z0-9_]*)\b(["']?\s*[:=]\s*["']?)(\[REDACTED\]|[^"'&\s\\,;]+)`)
+	// Covers JSON-escaped delimiters (\u0026 = '&', \u003f = '?'), common token prefixes, and 3-part JWTs.
+	prefixedTokenRe = regexp.MustCompile(`(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|lgm_[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`)
 	jsonDelimRe     = regexp.MustCompile(`(?i)(\\u0026|\\u003f)`)
 )
 

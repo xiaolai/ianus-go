@@ -410,3 +410,74 @@ func TestRedactAuthHeaderBeforeJSONDelimsAndCookieAndXAPIKey(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactJWTAndSessionToken(t *testing.T) {
+	const (
+		dummyJWT   = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyIsInJvbGUiOiJkZW1vIn0.dummysignaturevalue123"
+		dummyToken = "opaque-session-tok-987654"
+	)
+	r := activity.NewRedactor()
+
+	textCases := []struct {
+		name  string
+		input string
+		leak  string
+	}{
+		{"jwt_standalone", "got " + dummyJWT + " end", dummyJWT},
+		{"jwt_in_session_id_json", `{"session_id":"` + dummyJWT + `","ok":true}`, dummyJWT},
+		{"session_token_eq", "session_token=" + dummyToken, dummyToken},
+		{"session_token_json_text", `{"session_token":"` + dummyToken + `","ok":true}`, dummyToken},
+	}
+	for _, tc := range textCases {
+		t.Run("text_"+tc.name, func(t *testing.T) {
+			got := activity.RedactText(tc.input)
+			if strings.Contains(got, tc.leak) {
+				t.Fatalf("RedactText(%q) leaked %q in %q", tc.input, tc.leak, got)
+			}
+			if !strings.Contains(got, activity.RedactedPlaceholder) {
+				t.Fatalf("RedactText(%q) missing placeholder in %q", tc.input, got)
+			}
+			if twice := activity.RedactText(got); twice != got {
+				t.Fatalf("RedactText not idempotent:\n once: %q\ntwice: %q", got, twice)
+			}
+		})
+	}
+
+	jsonCases := []struct {
+		name  string
+		input string
+		leak  string
+		want  string
+	}{
+		{"jwt_in_session_id", `{"session_id":"` + dummyJWT + `","ok":true}`, dummyJWT, `"session_id":"[REDACTED]"`},
+		{"session_token_key", `{"session_token":"` + dummyToken + `","ok":true}`, dummyToken, `"session_token":"[REDACTED]"`},
+		{"session_token_hyphenated", `{"session-token":"` + dummyToken + `","ok":true}`, dummyToken, `"session-token":"[REDACTED]"`},
+	}
+	for _, tc := range jsonCases {
+		t.Run("json_"+tc.name, func(t *testing.T) {
+			got := r.RedactJSON(json.RawMessage(tc.input))
+			if !json.Valid(got) {
+				t.Fatalf("RedactJSON produced invalid JSON: %s", got)
+			}
+			if strings.Contains(string(got), tc.leak) {
+				t.Fatalf("RedactJSON(%s) leaked %q in %s", tc.input, tc.leak, got)
+			}
+			if !strings.Contains(string(got), tc.want) {
+				t.Fatalf("RedactJSON(%s) = %s, want substring %s", tc.input, got, tc.want)
+			}
+			if twice := r.RedactJSON(got); string(twice) != string(got) {
+				t.Fatalf("RedactJSON not idempotent:\n once=%s\ntwice=%s", got, twice)
+			}
+		})
+	}
+
+	// Standalone harmless identifiers must remain untouched (no false positives from JWT regex).
+	for _, safe := range []string{
+		"abc-123-harmless",
+		"550e8400-e29b-41d4-a716-446655440000",
+	} {
+		if got := activity.RedactText(safe); got != safe {
+			t.Fatalf("unexpected redaction of harmless value: got %q, want %q", got, safe)
+		}
+	}
+}

@@ -837,3 +837,80 @@ func TestSyncValidationErrorsAndDestCases(t *testing.T) {
 		t.Fatalf("reason = %s, want dest_matches", it.Reason)
 	}
 }
+
+func TestSyncCodexConfigJSONJWTAndSessionTokenPolicy(t *testing.T) {
+	const dummyJWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyIsInJvbGUiOiJkZW1vIn0.dummysignaturevalue123"
+	ctx := context.Background()
+
+	t.Run("deny_jwt_in_session_id", func(t *testing.T) {
+		root := t.TempDir()
+		nativeDir := filepath.Join(root, "native-codex")
+		homeRoot := filepath.Join(root, "home")
+		writeFile(t, filepath.Join(nativeDir, "config.json"), `{"session_id":"`+dummyJWT+`"}`+"\n", 0o644)
+
+		res, err := sync.Sync(ctx, sync.Request{
+			Provider:  account.ProviderCodex,
+			AccountID: "acct-jwt",
+			NativeDir: nativeDir,
+			HomeRoot:  homeRoot,
+		})
+		if err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if res.Copied != 0 || res.Denied != 1 {
+			t.Fatalf("counts = %+v, want Copied=0 Denied=1", res)
+		}
+		if it := findItem(t, res.Items, "config.json"); it.Action != sync.ActionDeny || it.Reason != sync.ReasonSecretCanary {
+			t.Fatalf("config.json = %+v, want deny/%s", it, sync.ReasonSecretCanary)
+		}
+	})
+
+	t.Run("deny_session_token", func(t *testing.T) {
+		root := t.TempDir()
+		nativeDir := filepath.Join(root, "native-codex")
+		homeRoot := filepath.Join(root, "home")
+		writeFile(t, filepath.Join(nativeDir, "config.json"), `{"session_token":"opaque-session-tok-987654"}`+"\n", 0o644)
+
+		res, err := sync.Sync(ctx, sync.Request{
+			Provider:  account.ProviderCodex,
+			AccountID: "acct-sesstok",
+			NativeDir: nativeDir,
+			HomeRoot:  homeRoot,
+		})
+		if err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if res.Copied != 0 || res.Denied != 1 {
+			t.Fatalf("counts = %+v, want Copied=0 Denied=1", res)
+		}
+		if it := findItem(t, res.Items, "config.json"); it.Action != sync.ActionDeny || it.Reason != sync.ReasonSecretCanary {
+			t.Fatalf("config.json = %+v, want deny/%s", it, sync.ReasonSecretCanary)
+		}
+	})
+
+	t.Run("allow_harmless_session_id", func(t *testing.T) {
+		root := t.TempDir()
+		nativeDir := filepath.Join(root, "native-codex")
+		homeRoot := filepath.Join(root, "home")
+		writeFile(t, filepath.Join(nativeDir, "config.json"), `{"session_id":"abc-123-harmless"}`+"\n", 0o644)
+
+		res, err := sync.Sync(ctx, sync.Request{
+			Provider:  account.ProviderCodex,
+			AccountID: "acct-harmless",
+			NativeDir: nativeDir,
+			HomeRoot:  homeRoot,
+		})
+		if err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if res.Copied != 1 || res.Denied != 0 {
+			t.Fatalf("counts = %+v, want Copied=1 Denied=0", res)
+		}
+		if it := findItem(t, res.Items, "config.json"); it.Action != sync.ActionCopy {
+			t.Fatalf("config.json = %+v, want copy", it)
+		}
+		if _, err := os.Stat(filepath.Join(res.DestRoot, "config.json")); err != nil {
+			t.Fatalf("expected config.json copied to dest: %v", err)
+		}
+	})
+}

@@ -132,7 +132,11 @@ func TestR1OlderFailedProbeAndTimeoutDoNotMarkFreshSnapshotStale(t *testing.T) {
 		_, pErr := rt.ProbeAccount(ctx, acct.AccountID, ProbeOptions{TTL: 5 * time.Minute})
 		failDone <- pErr
 	}()
-	<-failStarted
+	select {
+	case <-failStarted:
+	case pErr := <-failDone:
+		t.Fatalf("older failing probe returned before starting: %v", pErr)
+	}
 
 	// Newer successful probe at t=+10s finishes first.
 	clk.Advance(10 * time.Second)
@@ -167,7 +171,11 @@ func TestR1OlderFailedProbeAndTimeoutDoNotMarkFreshSnapshotStale(t *testing.T) {
 		_, pErr := rt.ProbeAccount(ctx, acct.AccountID, ProbeOptions{TTL: 5 * time.Minute})
 		toDone <- pErr
 	}()
-	<-timeoutStarted
+	select {
+	case <-timeoutStarted:
+	case pErr := <-toDone:
+		t.Fatalf("older timeout probe returned before starting: %v", pErr)
+	}
 
 	clk.Advance(10 * time.Second)
 	newerTS := clk.Now()
