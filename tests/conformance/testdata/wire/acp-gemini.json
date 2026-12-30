@@ -3,34 +3,58 @@
   "id": 1,
   "result": {
     "protocolVersion": 1,
-    "agentCapabilities": {
-      "loadSession": true,
-      "promptCapabilities": {
-        "image": true,
-        "audio": false,
-        "embeddedContext": true
-      },
-      "sessionCapabilities": {
-        "resume": {},
-        "close": {},
-        "list": {}
-      }
-    },
-    "agentInfo": {
-      "name": "gemini-cli",
-      "version": "0.1.0"
-    },
     "authMethods": [
       {
         "id": "oauth-personal",
-        "name": "Google OAuth",
-        "description": "Log in with Google OAuth"
+        "name": "Log in with Google",
+        "description": "Log in with your Google account"
       },
       {
         "id": "gemini-api-key",
         "name": "Gemini API key",
-        "description": "Use a Gemini API key"
+        "description": "Use an API key with Gemini Developer API",
+        "_meta": {
+          "api-key": {
+            "provider": "google"
+          }
+        }
+      },
+      {
+        "id": "vertex-ai",
+        "name": "Vertex AI",
+        "description": "Use an API key with Vertex AI GenAI API"
+      },
+      {
+        "id": "gateway",
+        "name": "AI API Gateway",
+        "description": "Use a custom AI API Gateway",
+        "_meta": {
+          "gateway": {
+            "protocol": "google",
+            "restartRequired": "false"
+          }
+        }
       }
-    ]
+    ],
+    "agentInfo": {
+      "name": "gemini-cli",
+      "title": "Gemini CLI",
+      "version": "0.74.1"
+    },
+    "agentCapabilities": {
+      "loadSession": true,
+      "sessionCapabilities": {
+        "close": {}
+      },
+      "promptCapabilities": {
+        "image": true,
+        "audio": true,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true
+      }
+    }
   }
 }

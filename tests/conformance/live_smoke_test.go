@@ -21,6 +21,7 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/approval"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/dialect/codexapp"
+	"github.com/xiaolai/ianus-go/pkg/quota"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
@@ -138,6 +139,81 @@ func TestLiveGrokInitialize(t *testing.T) {
 		t.Fatalf("StartServer grok: %v", err)
 	}
 	t.Logf("grok initialized name=%q version=%q proto=%q", srv.Protocol.Name, srv.Protocol.Version, srv.Protocol.ProtocolVersion)
+}
+
+func TestLiveGeminiACPInitialize(t *testing.T) {
+	bin := requireBinary(t, "gemini")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rt, home := openHermeticRuntime(t)
+
+	acct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "live-gemini-1",
+			Provider:  account.ProviderGemini,
+			Mode:      state.IsolationIsolated,
+			AuthState: state.AuthLoggedIn,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount gemini: %v", err)
+	}
+	srv, err := rt.StartServer(ctx, acct.AccountID, runtime.ServerOptions{CWD: home, BinaryPath: bin})
+	if err != nil {
+		t.Fatalf("StartServer gemini: %v", err)
+	}
+	if srv.Protocol.Name != "gemini-cli" || srv.Protocol.ProtocolVersion != "1" || srv.Protocol.Version == "" {
+		t.Fatalf("unexpected gemini protocol info: %+v", srv.Protocol)
+	}
+	if !srv.Protocol.Capabilities.Resume || len(srv.Protocol.AuthMethods) == 0 {
+		t.Fatalf("unexpected gemini capabilities: %+v", srv.Protocol.Capabilities)
+	}
+
+	prober := quota.NewProber(nil)
+	prober.GeminiBinary = bin
+	obs := prober.Probe(ctx, quota.ProbeRequest{Account: acct})
+	if obs.Availability != quota.AvailabilityUnsupported || len(obs.Windows) != 0 {
+		t.Fatalf("expected honest AvailabilityUnsupported with 0 fake windows, got %+v", obs)
+	}
+	t.Logf("gemini initialized name=%q version=%q proto=%q auth=%v quota_avail=%s",
+		srv.Protocol.Name, srv.Protocol.Version, srv.Protocol.ProtocolVersion, srv.Protocol.AuthMethods, obs.Availability)
+}
+
+func TestLiveClaudeACPInitialize(t *testing.T) {
+	bin := requireBinary(t, "claude-agent-acp")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rt, home := openHermeticRuntime(t)
+
+	acct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "live-claude-acp-1",
+			Provider:  account.ProviderClaude,
+			Mode:      state.IsolationIsolated,
+			AuthState: state.AuthLoggedIn,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount claude-acp: %v", err)
+	}
+	srv, err := rt.StartServer(ctx, acct.AccountID, runtime.ServerOptions{
+		CWD:             home,
+		BinaryPath:      bin,
+		DialectOverride: dialect.DialectClaudeACP,
+	})
+	if err != nil {
+		t.Fatalf("StartServer claude-agent-acp: %v", err)
+	}
+	if srv.Dialect != string(dialect.DialectClaudeACP) {
+		t.Fatalf("srv.Dialect = %q, want %q", srv.Dialect, dialect.DialectClaudeACP)
+	}
+	if srv.Protocol.Name != "@zed-industries/claude-agent-acp" || srv.Protocol.ProtocolVersion != "1" || srv.Protocol.Version == "" {
+		t.Fatalf("unexpected claude-agent-acp protocol info: %+v", srv.Protocol)
+	}
+	if !srv.Protocol.Capabilities.Resume || !srv.Protocol.Capabilities.Fork {
+		t.Fatalf("unexpected claude-agent-acp capabilities: %+v", srv.Protocol.Capabilities)
+	}
+	t.Logf("claude-agent-acp initialized name=%q version=%q proto=%q", srv.Protocol.Name, srv.Protocol.Version, srv.Protocol.ProtocolVersion)
 }
 
 func TestLiveClaudeLoopbackSSEStreamTurnDenyInterrupt(t *testing.T) {

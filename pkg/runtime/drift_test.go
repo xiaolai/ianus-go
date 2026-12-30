@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,8 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 )
+
+var wireFixtureEmailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 
 func wireFixturesDir(t *testing.T) string {
 	t.Helper()
@@ -40,7 +43,7 @@ func TestCheckWireGoldenFixturesMatchAndAreSanitized(t *testing.T) {
 		}
 		// Ensure golden fixtures carry zero emails, bearer headers, or API token prefixes.
 		s := string(data)
-		if strings.Contains(s, "@") {
+		if wireFixtureEmailRe.MatchString(s) {
 			t.Fatalf("fixture %s.json appears to contain an email address", spec.Target)
 		}
 		if strings.Contains(s, "Bearer ") || strings.Contains(s, "sk-") || strings.Contains(s, "ya29.") || strings.Contains(s, "ghp_") {
@@ -131,5 +134,36 @@ func TestCheckWireUnavailableAndReadOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, "runtime.db")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("CheckWire unexpectedly created runtime.db: %v", err)
+	}
+}
+
+func TestCheckWireVersionInputJSONRPCInitialize(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "fake-claude-acp")
+	body := `#!/bin/sh
+IFS= read -r line || exit 1
+case "$line" in
+  *'"method":"initialize"'*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"@zed-industries/claude-agent-acp","title":"Claude Agent","version":"0.23.1"},"authMethods":[]}}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+`
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil { //nolint:gosec // G306: test helper executable
+		t.Fatalf("write fake script: %v", err)
+	}
+	rep := runtime.CheckWire(context.Background(), runtime.WireCheckOptions{
+		Targets:         []string{"claude-acp"},
+		FixturesDir:     wireFixturesDir(t),
+		BinaryOverrides: map[string]string{"claude-acp": script},
+	})
+	if len(rep.Entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(rep.Entries))
+	}
+	e := rep.Entries[0]
+	if e.Status != runtime.DriftOK || e.ObservedVersion != "0.23.1" {
+		t.Fatalf("expected DriftOK 0.23.1 via VersionInput, got %+v", e)
 	}
 }

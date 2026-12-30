@@ -18,6 +18,7 @@ func NewClaudeACPDialect() *Dialect {
 }
 
 func buildClaudeACPLaunchPlan(profile dialect.Profile, opts dialect.LaunchOptions) (dialect.LaunchPlan, error) {
+	bin := dialect.ResolveBinary(opts.BinaryPath, "claude-agent-acp")
 	env := dialect.CopyEnv(profile.Env)
 	if profile.Mode == state.IsolationIsolated {
 		hasConfigDir := envHasNonEmpty(env, "CLAUDE_CONFIG_DIR") || strings.TrimSpace(profile.VendorHome) != ""
@@ -31,10 +32,11 @@ func buildClaudeACPLaunchPlan(profile dialect.Profile, opts dialect.LaunchOption
 		if !envHasNonEmpty(env, "HOME") && strings.TrimSpace(profile.HomeDir) != "" {
 			env = append(env, "HOME="+profile.HomeDir)
 		}
+		env = preserveMiseEnvIfShim(bin, env)
 	}
 	args := append([]string(nil), opts.ExtraFlags...)
 	return dialect.LaunchPlan{
-		Binary: dialect.ResolveBinary(opts.BinaryPath, "claude-agent-acp"),
+		Binary: bin,
 		Args:   args,
 		Env:    env,
 		Dir:    opts.CWD,
