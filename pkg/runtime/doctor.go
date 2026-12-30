@@ -7,6 +7,7 @@ import (
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/approval"
+	"github.com/xiaolai/ianus-go/pkg/journal"
 )
 
 func (rt *Runtime) buildDoctorReport(ctx context.Context) (DoctorReport, error) {
@@ -21,6 +22,9 @@ func (rt *Runtime) buildDoctorReport(ctx context.Context) (DoctorReport, error) 
 	leases, err := rt.store.ListActiveLeases(ctx)
 	if err != nil {
 		return DoctorReport{}, err
+	}
+	if leases == nil {
+		leases = make([]journal.LeaseRecord, 0)
 	}
 	goos := rt.cfg.GOOS
 	if goos == "" {

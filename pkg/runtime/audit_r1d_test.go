@@ -635,6 +635,7 @@ func TestFix10_BusEventSinkFiltersCanonicalTurnLifecycleEvents(t *testing.T) {
 				activity.KindTurnFailed,
 				activity.KindTurnCancelled,
 				activity.KindTurnLost,
+				activity.KindApprovalReq,
 			} {
 				cb.Sink.Emit(activity.Envelope{Level: activity.LevelL0, Kind: k, SessionID: req.SessionID, TurnID: req.TurnID})
 			}
@@ -664,8 +665,8 @@ func TestFix10_BusEventSinkFiltersCanonicalTurnLifecycleEvents(t *testing.T) {
 	if counts[activity.KindTurnStarted] != 1 || counts[activity.KindTurnCompleted] != 1 {
 		t.Fatalf("expected exactly 1 started and 1 completed, got %+v", counts)
 	}
-	if counts[activity.KindTurnFailed] != 0 || counts[activity.KindTurnCancelled] != 0 || counts[activity.KindTurnLost] != 0 {
-		t.Fatalf("unexpected filtered lifecycle kinds leaked: %+v", counts)
+	if counts[activity.KindTurnFailed] != 0 || counts[activity.KindTurnCancelled] != 0 || counts[activity.KindTurnLost] != 0 || counts[activity.KindApprovalReq] != 0 {
+		t.Fatalf("unexpected filtered runtime-owned kinds leaked: %+v", counts)
 	}
 	if counts[activity.KindRawFrame] != 1 || counts[activity.KindMessageDelta] != 1 || counts[activity.KindToolStarted] != 1 {
 		t.Fatalf("expected L2/L1 non-lifecycle events preserved, got %+v", counts)

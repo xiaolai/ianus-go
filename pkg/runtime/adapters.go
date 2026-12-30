@@ -151,6 +151,12 @@ func (l *journalLeaseStore) lookupKey(serverID string) (proc.ServerKey, bool) {
 	return k, ok
 }
 
+func (l *journalLeaseStore) evictServerID(serverID string) {
+	l.mu.Lock()
+	delete(l.bySrvID, serverID)
+	l.mu.Unlock()
+}
+
 func (l *journalLeaseStore) AcquireLease(ctx context.Context, serverID, turnID string, id proc.ProcessIdentity, lockKey string) (string, error) {
 	l.mu.RLock()
 	key, hasKey := l.byLock[lockKey]
@@ -343,30 +349,16 @@ type busEventSink struct {
 	rt *Runtime
 }
 
-func isCanonicalTurnLifecycleKind(kind activity.Kind) bool {
+func isRuntimeOwnedActivityKind(kind activity.Kind) bool {
 	switch kind {
-	case activity.KindTurnStarted,
-		activity.KindTurnCompleted,
-		activity.KindTurnFailed,
-		activity.KindTurnCancelled,
-		activity.KindTurnLost:
+	case activity.KindTurnStarted, activity.KindTurnCompleted, activity.KindTurnFailed,
+		activity.KindTurnCancelled, activity.KindTurnLost, activity.KindApprovalReq:
 		return true
-	case activity.KindServerState,
-		activity.KindSessionState,
-		activity.KindMessageDelta,
-		activity.KindThoughtDelta,
-		activity.KindToolStarted,
-		activity.KindToolUpdated,
-		activity.KindToolCompleted,
-		activity.KindSubagentStarted,
-		activity.KindSubagentDone,
-		activity.KindApprovalReq,
-		activity.KindApprovalRes,
-		activity.KindUsageUpdated,
-		activity.KindPlanUpdated,
-		activity.KindRawFrame,
-		activity.KindDiagnosticStderr,
-		activity.KindSubscriberLagged:
+	case activity.KindServerState, activity.KindSessionState, activity.KindMessageDelta,
+		activity.KindThoughtDelta, activity.KindToolStarted, activity.KindToolUpdated,
+		activity.KindToolCompleted, activity.KindSubagentStarted, activity.KindSubagentDone,
+		activity.KindApprovalRes, activity.KindUsageUpdated, activity.KindPlanUpdated,
+		activity.KindRawFrame, activity.KindDiagnosticStderr, activity.KindSubscriberLagged:
 		return false
 	default:
 		return false
@@ -374,9 +366,9 @@ func isCanonicalTurnLifecycleKind(kind activity.Kind) bool {
 }
 
 func (s busEventSink) Emit(env activity.Envelope) {
-	// Runtime is the sole publisher of canonical turn lifecycle events strictly
-	// after durable SQLite commit; preserve L2 RawFrame and all other events.
-	if isCanonicalTurnLifecycleKind(env.Kind) {
+	// Runtime is the sole publisher of canonical turn lifecycle and
+	// approval.requested events (with approval_id + generation) after commit.
+	if isRuntimeOwnedActivityKind(env.Kind) {
 		return
 	}
 	s.rt.publishEnvelope(context.Background(), env)

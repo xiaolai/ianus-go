@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -13,16 +14,30 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
 
+type startLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 func (rt *Runtime) lockServerStart(key proc.ServerKey) func() {
 	rt.startLocksMu.Lock()
-	mu := rt.startLocks[key]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		rt.startLocks[key] = mu
+	entry := rt.startLocks[key]
+	if entry == nil {
+		entry = &startLockEntry{}
+		rt.startLocks[key] = entry
 	}
+	entry.refs++
 	rt.startLocksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		rt.startLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && rt.startLocks[key] == entry {
+			delete(rt.startLocks, key)
+		}
+		rt.startLocksMu.Unlock()
+	}
 }
 
 func (rt *Runtime) cleanupTimeoutCtx(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -66,16 +81,23 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 		// Avoid deleting a live server's deterministic grok socket dir if one existed.
 		return ServerInfo{}, ErrRuntimeClosed
 	}
+	var stale *attachedServer
 	if existing, found := rt.serversByKey[key]; found {
 		if _, live := rt.pool.Get(key); live {
 			info := snapshotServer(existing)
 			rt.mu.Unlock()
 			return info, nil
 		}
+		stale = existing
 		delete(rt.servers, existing.srv.ID())
 		delete(rt.serversByKey, key)
 	}
 	rt.mu.Unlock()
+	if stale != nil {
+		_ = ignoreClosed(stale.client.Close())
+		_ = stale.profile.CleanupGrokSock()
+		rt.leases.evictServerID(stale.srv.ID())
+	}
 
 	bin := opts.BinaryPath
 	if bin == "" && rt.cfg.BinaryOverrides != nil {
@@ -94,8 +116,9 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 	procSpec := planToProc(plan)
 	if rp.Account.Mode == state.IsolationNative && procSpec.Env == nil {
 		// proc.LaunchSpec treats nil Env as empty (fail-closed); native mode
-		// explicitly opts in to the host environment so native logins work.
-		procSpec.Env = os.Environ()
+		// inherits the scrubbed host environment so native logins work without
+		// conflicting vendor API keys or config-dir overrides hijacking auth.
+		procSpec.Env = account.ScrubNativeEnv(os.Environ())
 	}
 	srv, reused, err := rt.pool.Acquire(ctx, key, procSpec)
 	if err != nil {
@@ -133,10 +156,25 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 	}
 	protoInfo, err := client.Initialize(ctx)
 	if err != nil {
-		cCtx, cancel := rt.cleanupTimeoutCtx(ctx)
-		_ = rt.pool.Stop(cCtx, key)
-		cancel()
-		_ = client.Close()
+		// If the child exited on Initialize, let proc.Pool.onServerExit record
+		// the crash and preserve restart backoff instead of wiping the entry via Stop.
+		exited := false
+		if errors.Is(err, dialect.ErrClientClosed) {
+			wait := min(rt.cfg.KillGrace, 500*time.Millisecond)
+			timer := time.NewTimer(wait)
+			select {
+			case <-srv.Done():
+				exited = true
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+		if !exited {
+			cCtx, cancel := rt.cleanupTimeoutCtx(ctx)
+			_ = rt.pool.Stop(cCtx, key)
+			cancel()
+		}
+		_ = ignoreClosed(client.Close())
 		_ = rp.CleanupGrokSock()
 		return ServerInfo{}, err
 	}

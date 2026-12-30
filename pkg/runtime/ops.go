@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/approval"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/journal"
-	"github.com/xiaolai/ianus-go/pkg/proc"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
 
@@ -93,6 +91,9 @@ func (rt *Runtime) registerAccount(ctx context.Context, req RegisterAccountReque
 }
 
 func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Session, error) {
+	if len(req.Env) > 0 {
+		return Session{}, fmt.Errorf("%w: openSession env overrides not supported by dialects", dialect.ErrUnsupported)
+	}
 	serverID := req.ServerID
 	if serverID == "" {
 		if req.AccountID == "" {
@@ -118,14 +119,16 @@ func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Ses
 		return Session{}, err
 	}
 	var (
-		nativeID string
-		err      error
+		nativeID   string
+		startedNew bool
+		err        error
 	)
 	if req.ResumeNativeID != "" {
 		nativeID = req.ResumeNativeID
 		err = att.client.ResumeSession(ctx, dialect.ResumeSessionRequest{SessionID: sid, NativeID: nativeID, CWD: req.CWD})
 	} else {
 		nativeID, err = att.client.StartSession(ctx, dialect.StartSessionRequest{SessionID: sid, CWD: req.CWD, Model: req.Model, Env: req.Env})
+		startedNew = err == nil
 	}
 	if err != nil {
 		return Session{}, err
@@ -137,6 +140,9 @@ func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Ses
 		IsolationMode: uint8(att.profile.Account.Mode), CWD: req.CWD, State: uint8(state.SessionActive),
 	})
 	if err != nil {
+		if startedNew && nativeID != "" {
+			_ = att.client.CloseSession(context.WithoutCancel(ctx), nativeID)
+		}
 		return Session{}, err
 	}
 	rt.mu.Lock()
@@ -272,13 +278,22 @@ func (rt *Runtime) cancelTurn(ctx context.Context, turnID string) error {
 }
 
 func (rt *Runtime) subscribeFrom(ctx context.Context, afterSeq int64, filter activity.Filter) ([]activity.Envelope, *activity.Subscription, error) {
-	// Hold publishMu across Subscribe and SQLite replay so no publisher can slip
-	// between them and cause duplicates or pre-return buffer overflow.
+	// Hold publishMu only to subscribe and snapshot hiSeq so replay paging
+	// never stalls live publishers, while sub captures strictly seq > hiSeq.
 	rt.publishMu.Lock()
-	defer rt.publishMu.Unlock()
-
 	sub := rt.bus.Subscribe(filter, rt.cfg.BusBufferSize)
+	hiSeq, err := rt.store.LatestSeq(ctx)
+	rt.publishMu.Unlock()
+	if err != nil {
+		sub.Close()
+		return nil, nil, err
+	}
+	if hiSeq <= afterSeq {
+		return nil, sub, nil
+	}
+
 	jf := activityFilterToJournal(filter)
+	jf.MaxSeq = hiSeq
 	var history []activity.Envelope
 	cursor := afterSeq
 	for {
@@ -294,81 +309,11 @@ func (rt *Runtime) subscribeFrom(ctx context.Context, afterSeq int64, filter act
 			break
 		}
 		cursor = page[len(page)-1].Seq
+		if cursor >= hiSeq {
+			break
+		}
 	}
 	return history, sub, nil
-}
-
-func (rt *Runtime) closeRuntime(ctx context.Context) error {
-	rt.mu.Lock()
-	if rt.closed {
-		rt.mu.Unlock()
-		return nil
-	}
-	rt.closed = true
-	atts := make([]*attachedServer, 0, len(rt.servers))
-	for _, att := range rt.servers {
-		atts = append(atts, att)
-	}
-	rt.servers = make(map[string]*attachedServer)
-	rt.serversByKey = make(map[proc.ServerKey]*attachedServer)
-	rt.mu.Unlock()
-
-	// Drain any handleApprovalRequest holding publishMu before failing pending
-	// tickets; subsequent requests see rt.closed == true and refuse to register.
-	rt.publishMu.Lock()
-	rt.mu.Lock()
-	turnIDs := make([]string, 0, len(rt.turns))
-	for tid := range rt.turns {
-		turnIDs = append(turnIDs, tid)
-	}
-	rt.mu.Unlock()
-	for _, tid := range turnIDs {
-		rt.approvals.FailTurn(tid, approval.ErrTurnCancelled)
-	}
-	for _, att := range atts {
-		rt.approvals.FailServer(att.srv.ID(), approval.ErrServerLost)
-	}
-	rt.publishMu.Unlock()
-
-	var firstErr error
-	if err := rt.pool.StopAll(ctx); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	rt.startWG.Wait()
-	for _, att := range atts {
-		if err := ignoreClosed(att.client.Close()); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		if err := att.profile.CleanupGrokSock(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	rt.bus.Close()
-	if err := rt.store.Close(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
-}
-
-// ignoreClosed suppresses os.ErrClosed returned by dialect transports whose
-// underlying *os.File pipes were already closed by proc.Pool.StopAll.
-func ignoreClosed(err error) error {
-	if err == nil || errors.Is(err, os.ErrClosed) {
-		if err == nil {
-			return nil
-		}
-		if multi, ok := err.(interface{ Unwrap() []error }); ok {
-			var keep []error
-			for _, sub := range multi.Unwrap() {
-				if sub != nil && !errors.Is(sub, os.ErrClosed) {
-					keep = append(keep, sub)
-				}
-			}
-			return errors.Join(keep...)
-		}
-		return nil
-	}
-	return err
 }
 
 func snapshotServer(att *attachedServer) ServerInfo {

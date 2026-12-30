@@ -50,8 +50,9 @@ type Config struct {
 	GOOS            string
 	AgyAppDataRel   string
 	PathEnv         string
-	Registry        *dialect.Registry
-	BinaryOverrides map[account.Provider]string
+	Registry             *dialect.Registry
+	BinaryOverrides      map[account.Provider]string
+	SkipStartupReconcile bool
 }
 
 // DefaultConfig returns safe default runtime settings.

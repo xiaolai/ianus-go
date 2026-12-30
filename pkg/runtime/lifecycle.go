@@ -52,10 +52,26 @@ func (rt *Runtime) publishCommitted(recs []journal.ActivityRecord) {
 }
 
 func (rt *Runtime) handleServerState(serverID string, key proc.ServerKey, dec state.ServerDecision, cause error) {
-	rt.leases.bindServerID(serverID, key)
-	if dec.NextState == state.ServerStopped || dec.NextState == state.ServerRestarting {
-		rt.failServerTurns(serverID, cause)
+	var detached *attachedServer
+	stopping := dec.NextState == state.ServerStopped || dec.NextState == state.ServerRestarting
+	if stopping {
+		rt.mu.Lock()
+		if att := rt.servers[serverID]; att != nil {
+			detached = att
+			delete(rt.servers, serverID)
+			if rt.serversByKey[key] == att {
+				delete(rt.serversByKey, key)
+			}
+		}
+		rt.mu.Unlock()
+		rt.failServerTurns(context.Background(), serverID, cause)
 		rt.approvals.FailServer(serverID, cause)
+		if detached != nil {
+			_ = ignoreClosed(detached.client.Close())
+			_ = detached.profile.CleanupGrokSock()
+		}
+	} else {
+		rt.leases.bindServerID(serverID, key)
 	}
 	payload := map[string]any{
 		"state":           dec.NextState,
@@ -75,6 +91,9 @@ func (rt *Runtime) handleServerState(serverID string, key proc.ServerKey, dec st
 		Kind:      activity.KindServerState,
 		Payload:   mustJSON(payload),
 	})
+	if stopping {
+		rt.leases.evictServerID(serverID)
+	}
 }
 
 func (rt *Runtime) handleServerStderr(serverID, redactedLine string) {
@@ -190,7 +209,7 @@ func (rt *Runtime) handleApprovalRequest(ctx context.Context, serverID string, r
 	return approvalToDialectDecision(res.Decision), res.Err
 }
 
-func (rt *Runtime) failServerTurns(serverID string, cause error) {
+func (rt *Runtime) failServerTurns(ctx context.Context, serverID string, cause error) {
 	rt.mu.Lock()
 	var turnIDs []string
 	for tid, at := range rt.turns {
@@ -205,7 +224,7 @@ func (rt *Runtime) failServerTurns(serverID string, cause error) {
 		msg = cause.Error()
 	}
 	for _, tid := range turnIDs {
-		_, _ = rt.transitionTurn(context.Background(), tid, state.EvTurnServerLost, "server_lost", msg)
+		_, _ = rt.transitionTurn(ctx, tid, state.EvTurnServerLost, "server_lost", msg)
 	}
 }
 

@@ -352,9 +352,42 @@ func TestLiveClaudeDeepSeekOptIn(t *testing.T) {
 	}
 }
 
+func collectTurnDeltaText(t *testing.T, ctx context.Context, rt *runtime.Runtime, sessionID, turnID string) (int, string) {
+	t.Helper()
+	hist, sub, err := rt.SubscribeFrom(ctx, 0, activity.Filter{SessionID: sessionID, TurnID: turnID, MaxLevel: activity.LevelL2})
+	if err != nil {
+		t.Fatalf("SubscribeFrom(%s/%s): %v", sessionID, turnID, err)
+	}
+	sub.Close()
+
+	var deltas strings.Builder
+	deltaCount := 0
+	for _, env := range hist {
+		if env.Kind == activity.KindMessageDelta {
+			deltaCount++
+			var p struct {
+				Text    string `json:"text"`
+				Delta   string `json:"delta"`
+				Content struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if json.Unmarshal(env.Payload, &p) == nil {
+				deltas.WriteString(p.Text)
+				deltas.WriteString(p.Delta)
+				deltas.WriteString(p.Content.Text)
+			}
+		}
+	}
+	return deltaCount, strings.TrimSpace(deltas.String())
+}
+
 func runNativeLiveTurn(t *testing.T, provider account.Provider, binary string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Setenv("ANTHROPIC_API_KEY", "poison-canary-never-use")
+	t.Setenv("OPENAI_API_KEY", "poison-canary-never-use")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	rt, _ := openHermeticRuntime(t)
 	workDir := t.TempDir()
@@ -390,50 +423,48 @@ func runNativeLiveTurn(t *testing.T, provider account.Provider, binary string) {
 		}
 		t.Fatalf("OpenSession(%s native): %v", provider, err)
 	}
-	res, err := rt.RunTurn(ctx, runtime.RunTurnRequest{
+
+	// Turn 1: plant code word and require populated Summary.
+	res1, err := rt.RunTurn(ctx, runtime.RunTurnRequest{
 		SessionID: sess.SessionID,
-		Prompt:    "Reply with the single word ok.",
+		Prompt:    "Remember the code word COBALT42 and reply with the single word ok.",
 	})
 	if err != nil {
 		if errors.Is(err, dialect.ErrAuthRequired) {
-			t.Skipf("%s native auth unavailable on RunTurn: %v", provider, err)
+			t.Skipf("%s native auth unavailable on RunTurn 1: %v", provider, err)
 		}
-		t.Fatalf("RunTurn(%s native): %v (state=%d)", provider, err, res.State)
+		t.Fatalf("RunTurn1(%s native): %v (state=%s)", provider, err, res1.State.String())
 	}
-	if res.State != state.TurnCompleted {
-		t.Fatalf("RunTurn(%s native) state = %d, want %d (TurnCompleted); res=%+v", provider, res.State, state.TurnCompleted, res)
+	if res1.State != state.TurnCompleted {
+		t.Fatalf("RunTurn1(%s native) state = %s, want TurnCompleted; res=%+v", provider, res1.State.String(), res1)
+	}
+	if strings.TrimSpace(res1.Result.Summary) == "" {
+		t.Fatalf("%s native turn 1 completed with empty Summary (res=%+v)", provider, res1)
 	}
 
-	hist, sub, err := rt.SubscribeFrom(ctx, 0, activity.Filter{SessionID: sess.SessionID, MaxLevel: activity.LevelL2})
+	// Turn 2: reuse the SAME warm server and session to verify multi-turn memory.
+	res2, err := rt.RunTurn(ctx, runtime.RunTurnRequest{
+		SessionID: sess.SessionID,
+		Prompt:    "What code word did I just ask you to remember? Reply with only that word.",
+	})
 	if err != nil {
-		t.Fatalf("SubscribeFrom: %v", err)
-	}
-	sub.Close()
-
-	var deltas strings.Builder
-	deltaCount := 0
-	for _, env := range hist {
-		if env.Kind == activity.KindMessageDelta {
-			deltaCount++
-			var p struct {
-				Text    string `json:"text"`
-				Delta   string `json:"delta"`
-				Content struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			}
-			if json.Unmarshal(env.Payload, &p) == nil {
-				deltas.WriteString(p.Text)
-				deltas.WriteString(p.Delta)
-				deltas.WriteString(p.Content.Text)
-			}
+		if errors.Is(err, dialect.ErrAuthRequired) {
+			t.Skipf("%s native auth unavailable on RunTurn 2: %v", provider, err)
 		}
+		t.Fatalf("RunTurn2(%s native): %v (state=%s)", provider, err, res2.State.String())
 	}
-	gotText := strings.TrimSpace(deltas.String())
-	if (deltaCount == 0 || gotText == "") && strings.TrimSpace(res.Result.Summary) == "" {
-		t.Fatalf("%s native turn completed with empty text (deltas=%d, hist=%d, summary=%q)", provider, deltaCount, len(hist), res.Result.Summary)
+	if res2.State != state.TurnCompleted {
+		t.Fatalf("RunTurn2(%s native) state = %s, want TurnCompleted; res=%+v", provider, res2.State.String(), res2)
 	}
-	t.Logf("%s native turn PASS version=%q deltas=%d summary=%q text=%q", provider, srv.Protocol.Version, deltaCount, res.Result.Summary, gotText)
+	deltas2, text2 := collectTurnDeltaText(t, ctx, rt, sess.SessionID, res2.TurnID)
+	combined2 := strings.ToUpper(res2.Result.Summary + "\n" + text2)
+	if !strings.Contains(combined2, "COBALT42") {
+		t.Fatalf("%s native warm turn 2 missed COBALT42 (summary=%q deltas=%d text=%q)", provider, res2.Result.Summary, deltas2, text2)
+	}
+	if servers := rt.ListServers(); len(servers) != 1 || servers[0].ServerID != srv.ServerID {
+		t.Fatalf("%s native turn 2 did not reuse warm server %s: %+v", provider, srv.ServerID, servers)
+	}
+	t.Logf("%s native 2-turn PASS version=%q t1_summary=%q t2_summary=%q t2_deltas=%d", provider, srv.Protocol.Version, res1.Result.Summary, res2.Result.Summary, deltas2)
 }
 
 func TestLiveCodexNativeTurn(t *testing.T) {

@@ -32,7 +32,7 @@ type Runtime struct {
 
 	accountEnvMu   sync.RWMutex
 	startLocksMu   sync.Mutex
-	startLocks     map[proc.ServerKey]*sync.Mutex
+	startLocks     map[proc.ServerKey]*startLockEntry
 	startWG        sync.WaitGroup
 	publishMu      sync.Mutex
 	mu             sync.Mutex
@@ -79,7 +79,7 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		approvals:      approval.NewRouter(cfg.Clock),
 		leases:         newJournalLeaseStore(store, cfg.Clock),
 		registry:       cfg.Registry,
-		startLocks:     make(map[proc.ServerKey]*sync.Mutex),
+		startLocks:     make(map[proc.ServerKey]*startLockEntry),
 		servers:        make(map[string]*attachedServer),
 		serversByKey:   make(map[proc.ServerKey]*attachedServer),
 		sessionDigests: make(map[string]string),
@@ -98,13 +98,15 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		OnStderr:   rt.handleServerStderr,
 	})
 
-	report, err := rt.ReconcileStartup(ctx)
-	if err != nil {
-		rt.bus.Close()
-		_ = store.Close()
-		return nil, err
+	if !cfg.SkipStartupReconcile {
+		report, err := rt.ReconcileStartup(ctx)
+		if err != nil {
+			rt.bus.Close()
+			_ = store.Close()
+			return nil, err
+		}
+		rt.startupReport = report
 	}
-	rt.startupReport = report
 	return rt, nil
 }
 
@@ -197,6 +199,29 @@ func (rt *Runtime) ListPendingApprovals(filter approval.Filter) []approval.Pendi
 // Doctor returns runtime health, active leases, capability matrix, and binaries.
 func (rt *Runtime) Doctor(ctx context.Context) (DoctorReport, error) {
 	return rt.buildDoctorReport(ctx)
+}
+
+// StopServer stops a live server (or clears an exhausted ServerStopped pool entry).
+func (rt *Runtime) StopServer(ctx context.Context, serverID string) error {
+	return rt.stopServer(ctx, serverID)
+}
+
+// CloseSession best-effort closes a native session, persists SessionClosed, and
+// evicts its in-memory identity digest binding.
+func (rt *Runtime) CloseSession(ctx context.Context, sessionID string) error {
+	return rt.closeSession(ctx, sessionID)
+}
+
+// LogoutAccount logs out an account, fences its generation, and stops all live
+// servers owned by that account so stale credentials cannot linger in memory.
+func (rt *Runtime) LogoutAccount(ctx context.Context, accountID string) (account.Account, int, error) {
+	return rt.logoutAccount(ctx, accountID)
+}
+
+// QuarantineAccount quarantines an account, fences its generation, and stops all
+// live servers owned by that account.
+func (rt *Runtime) QuarantineAccount(ctx context.Context, accountID, note string) (account.Account, int, error) {
+	return rt.quarantineAccount(ctx, accountID, note)
 }
 
 // Close fails pending approvals, stops all managed servers and dialect clients,

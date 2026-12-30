@@ -1,0 +1,232 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/xiaolai/ianus-go/pkg/account"
+	"github.com/xiaolai/ianus-go/pkg/activity"
+	"github.com/xiaolai/ianus-go/pkg/runtime"
+)
+
+func collectTurnDeltas(ctx context.Context, rt *runtime.Runtime, sessionID, turnID string) string {
+	hist, sub, err := rt.SubscribeFrom(ctx, 0, activity.Filter{
+		SessionID: sessionID,
+		TurnID:    turnID,
+		MaxLevel:  activity.LevelL1,
+		Kinds:     []activity.Kind{activity.KindMessageDelta},
+	})
+	if err != nil {
+		return ""
+	}
+	sub.Close()
+	var b strings.Builder
+	for _, env := range hist {
+		var p struct {
+			Text    string `json:"text"`
+			Delta   string `json:"delta"`
+			Content struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(env.Payload, &p) == nil {
+			b.WriteString(p.Text)
+			b.WriteString(p.Delta)
+			b.WriteString(p.Content.Text)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func cmdPS(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("ps", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if helped, err := parseFlags(fs, args); err != nil || helped {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("ps accepts no positional arguments")
+	}
+	rt, err := openRuntime(ctx, *home, true)
+	if err != nil {
+		return err
+	}
+	defer closeRuntime(ctx, rt)
+
+	doc, err := rt.Doctor(ctx)
+	if err != nil {
+		return err
+	}
+	out := struct {
+		Accounts []account.Account    `json:"accounts"`
+		Servers  []runtime.ServerInfo `json:"servers"`
+		Leases   int                  `json:"active_leases"`
+		Pending  int                  `json:"pending_approvals"`
+	}{
+		Accounts: doc.Accounts,
+		Servers:  doc.ActiveServers,
+		Leases:   len(doc.ActiveLeases),
+		Pending:  doc.PendingApprovals,
+	}
+	if *asJSON {
+		return writeJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "accounts=%d servers=%d active_leases=%d pending_approvals=%d\n",
+		len(out.Accounts), len(out.Servers), out.Leases, out.Pending)
+	for _, a := range out.Accounts {
+		_, _ = fmt.Fprintf(stdout, "  account %-20s provider=%-6s gen=%d auth=%s mode=%s\n",
+			a.AccountID, a.Provider, a.Generation, a.AuthState.String(), a.Mode.String())
+	}
+	for _, s := range out.Servers {
+		_, _ = fmt.Fprintf(stdout, "  server  %-20s provider=%-6s state=%s pid=%d\n",
+			s.ServerID, s.Provider, s.State.String(), s.PID)
+	}
+	return nil
+}
+
+func cmdTail(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	return streamActivities(ctx, "tail", args, stdout, stderr, true)
+}
+
+func cmdReplay(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	return streamActivities(ctx, "replay", args, stdout, stderr, false)
+}
+
+func streamActivities(ctx context.Context, name string, args []string, stdout, stderr io.Writer, allowFollow bool) error {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	after := fs.Int64("after", 0, "emit envelopes with seq > after")
+	session := fs.String("session", "", "filter by session ID")
+	turn := fs.String("turn", "", "filter by turn ID")
+	level := fs.Int("level", int(activity.LevelL2), "max level: 0|1|2")
+	asJSON := fs.Bool("json", false, "emit newline-delimited JSON")
+	follow := false
+	if allowFollow {
+		fs.BoolVar(&follow, "follow", false, "stream new events until interrupted")
+	}
+	if helped, err := parseFlags(fs, args); err != nil || helped {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%s accepts no positional arguments", name)
+	}
+	if *level < 0 || *level > int(activity.LevelL2) {
+		return fmt.Errorf("invalid level %d (expected 0|1|2)", *level)
+	}
+	rt, err := openRuntime(ctx, *home, true)
+	if err != nil {
+		return err
+	}
+	defer closeRuntime(ctx, rt)
+
+	filter := activity.Filter{
+		SessionID: *session,
+		TurnID:    *turn,
+		MaxLevel:  activity.Level(*level),
+	}
+	history, sub, err := rt.SubscribeFrom(ctx, *after, filter)
+	if err != nil {
+		return err
+	}
+	defer sub.Close()
+	for _, env := range history {
+		if err := printEnvelope(stdout, env, *asJSON); err != nil {
+			return err
+		}
+	}
+	if !follow {
+		return nil
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case env, ok := <-sub.Events():
+			if !ok {
+				return nil
+			}
+			if err := printEnvelope(stdout, env, *asJSON); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func cmdCancel(_ context.Context, args []string, _ io.Writer, stderr io.Writer) error {
+	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	_ = fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	turnID := fs.String("turn", "", "turn ID to cancel")
+	if helped, err := parseFlags(fs, args); err != nil || helped {
+		return err
+	}
+	if strings.TrimSpace(*turnID) == "" {
+		return fmt.Errorf("cancel requires --turn <id>")
+	}
+	return fmt.Errorf("cross-process turn cancellation is unsupported (no daemon control socket for turn %q)", *turnID)
+}
+
+func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if helped, err := parseFlags(fs, args); err != nil || helped {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("doctor accepts no positional arguments")
+	}
+	rt, err := openRuntime(ctx, *home, true)
+	if err != nil {
+		return err
+	}
+	defer closeRuntime(ctx, rt)
+
+	rep, err := rt.Doctor(ctx)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(stdout, rep)
+	}
+	_, _ = fmt.Fprintf(stdout, "ianus-go %s goos=%s home=%s last_seq=%d accounts=%d leases=%d\n",
+		rep.Version, rep.GOOS, rep.HomeDir, rep.LastSeq, len(rep.Accounts), len(rep.ActiveLeases))
+	for _, s := range rep.ActiveServers {
+		_, _ = fmt.Fprintf(stdout, "  server  %-20s provider=%-6s state=%s pid=%d\n",
+			s.ServerID, s.Provider, s.State.String(), s.PID)
+	}
+	for _, p := range []string{"codex", "agy", "grok", "claude"} {
+		path := rep.Binaries[p]
+		if path == "" {
+			path = "missing"
+		}
+		_, _ = fmt.Fprintf(stdout, "  %-6s %s\n", p, path)
+	}
+	return nil
+}
+
+func printEnvelope(w io.Writer, env activity.Envelope, asJSON bool) error {
+	if asJSON {
+		return writeJSON(w, env)
+	}
+	_, err := fmt.Fprintf(w, "%d L%d %-20s sid=%s tid=%s\n", env.Seq, env.Level, env.Kind, env.SessionID, env.TurnID)
+	return err
+}
+
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor> [flags]")
+}

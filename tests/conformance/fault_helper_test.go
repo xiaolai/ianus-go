@@ -42,6 +42,9 @@ func runFaultHelper(mode string) {
 		_, _ = os.Stdout.Write(append(b, '\n'))
 	}
 
+	if runSoakHelper(mode, sc, write) {
+		return
+	}
 	if mode == "claude-canary" {
 		runClaudeCanaryHelper(sc, write)
 		return
