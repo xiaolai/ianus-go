@@ -121,7 +121,7 @@ func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Ses
 	if _, err := rt.accounts.VerifyOwnership(ctx, att.profile.Account.AccountID, att.profile.Account.Generation, att.profile.Account.IdentityDigest); err != nil {
 		return Session{}, err
 	}
-	releaseSlot, err := rt.reserveServerSessionSlot(ctx, serverID, dialect.DialectID(att.key.Dialect))
+	releaseSlot, commitSlot, err := rt.reserveServerSessionSlot(ctx, serverID, dialect.DialectID(att.key.Dialect))
 	if err != nil {
 		return Session{}, err
 	}
@@ -141,11 +141,16 @@ func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Ses
 	if err != nil {
 		return Session{}, err
 	}
-	rec, err := rt.store.CreateSession(ctx, journal.SessionRecord{
-		SessionID: sid, ServerID: serverID, AccountID: att.profile.Account.AccountID,
-		Provider: string(att.profile.Account.Provider), Dialect: att.key.Dialect,
-		AccountGeneration: att.profile.Account.Generation, NativeID: nativeID,
-		IsolationMode: uint8(att.profile.Account.Mode), CWD: req.CWD, State: uint8(state.SessionActive),
+	var rec journal.SessionRecord
+	err = commitSlot(func() error {
+		var cErr error
+		rec, cErr = rt.store.CreateSession(ctx, journal.SessionRecord{
+			SessionID: sid, ServerID: serverID, AccountID: att.profile.Account.AccountID,
+			Provider: string(att.profile.Account.Provider), Dialect: att.key.Dialect,
+			AccountGeneration: att.profile.Account.Generation, NativeID: nativeID,
+			IsolationMode: uint8(att.profile.Account.Mode), CWD: req.CWD, State: uint8(state.SessionActive),
+		})
+		return cErr
 	})
 	if err != nil {
 		if startedNew && nativeID != "" {
