@@ -1,0 +1,25 @@
+# AI tool state (bare names match at any depth)
+.cc-suite/
+.cc-suite.md
+.codex/
+CLAUDE.md
+.claude/settings.local.json
+
+# Local environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Go build & test artifacts
+bin/
+*.test
+*.out
+coverage.out
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.legion/
