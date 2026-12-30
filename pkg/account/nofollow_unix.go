@@ -24,10 +24,10 @@ func ensureDirNoFollow(dir string) error {
 // O_NOFOLLOW|O_DIRECTORY, and tightens mode via fchmod on the opened fd.
 func ensureDirNoFollowTracked(dir string) (bool, error) {
 	created := false
-	fi, err := os.Lstat(dir)
+	fi, err := os.Lstat(dir) //nolint:gosec // G703: verifying non-symlink directory before O_NOFOLLOW open.
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		if mkErr := os.Mkdir(dir, isolatedDirPerm); mkErr != nil {
+		if mkErr := os.Mkdir(dir, isolatedDirPerm); mkErr != nil { //nolint:gosec // G703: creating isolated 0o700 dir followed by O_NOFOLLOW open.
 			if !errors.Is(mkErr, os.ErrExist) {
 				return false, fmt.Errorf("account: mkdir %q: %w", dir, mkErr)
 			}
