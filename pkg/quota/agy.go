@@ -72,40 +72,36 @@ func (p *Prober) probeAgy(ctx context.Context, req ProbeRequest) Observation {
 		return p.errObservation(req, SourceCLIJSON, avail, err)
 	}
 
+	obs := baseObservation(req, SourceCLIJSON)
 	if usageRes.ExitCode != 0 {
 		combined := string(usageRes.Stderr) + "\n" + string(usageRes.Stdout)
 		if isAgySignedOut(combined) {
-			obs := baseObservation(req, SourceCLIJSON)
 			obs.Availability = AvailabilityUnconfigured
 			obs.AccountStatus = &AccountStatusSnapshot{AuthState: state.AuthLoggedOut}
 			return obs
 		}
-		obs := baseObservation(req, SourceCLIJSON)
 		obs.Availability = AvailabilityError
 		msg := firstNonEmpty(string(bytes.TrimSpace(usageRes.Stderr)), string(bytes.TrimSpace(usageRes.Stdout)))
 		if msg == "" {
 			msg = fmt.Sprintf("agy usage exited with code %d", usageRes.ExitCode)
 		}
 		obs.Error = p.sanitize(msg)
-		return obs
-	}
-
-	windows, parseErr := ParseAgyUsage(usageRes.Stdout, req.LowBP)
-	if parseErr != nil {
-		if isAgySignedOut(string(usageRes.Stdout) + "\n" + string(usageRes.Stderr)) {
-			obs := baseObservation(req, SourceCLIJSON)
-			obs.Availability = AvailabilityUnconfigured
-			obs.AccountStatus = &AccountStatusSnapshot{AuthState: state.AuthLoggedOut}
-			return obs
+	} else {
+		windows, parseErr := ParseAgyUsage(usageRes.Stdout, req.LowBP)
+		if parseErr != nil {
+			if isAgySignedOut(string(usageRes.Stdout) + "\n" + string(usageRes.Stderr)) {
+				obs.Availability = AvailabilityUnconfigured
+				obs.AccountStatus = &AccountStatusSnapshot{AuthState: state.AuthLoggedOut}
+				return obs
+			}
+			obs = p.errObservation(req, SourceCLIJSON, AvailabilityError, parseErr)
+		} else {
+			now := req.Now
+			obs.Availability = AvailabilityObserved
+			obs.ObservedAt = &now
+			obs.Windows = windows
 		}
-		return p.errObservation(req, SourceCLIJSON, AvailabilityError, parseErr)
 	}
-
-	now := req.Now
-	obs := baseObservation(req, SourceCLIJSON)
-	obs.Availability = AvailabilityObserved
-	obs.ObservedAt = &now
-	obs.Windows = windows
 
 	if statusRes, sErr := p.runner().Run(ctx, RunSpec{
 		Binary: bin,

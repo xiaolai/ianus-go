@@ -654,3 +654,131 @@ func runFakeCodexServer() {
 		}
 	}
 }
+
+func TestAgy_UsageEligibilityErrorStillProbesStatusAndModels(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	var seenArgs [][]string
+
+	p := &Prober{
+		HomeRoot: dir,
+		Clock:    func() time.Time { return now },
+		Runner: fakeRunner{fn: func(_ context.Context, spec RunSpec) (RunResult, error) {
+			seenArgs = append(seenArgs, spec.Args)
+			joined := strings.Join(spec.Args, " ")
+			switch joined {
+			case "usage --json":
+				return RunResult{
+					ExitCode: 1,
+					Stderr:   []byte("Error: Eligibility check failed: region unsupported (sk-agy-secret-token-123456)"),
+				}, nil
+			case "login --status":
+				return RunResult{
+					ExitCode: 0,
+					Stdout:   []byte(`{"loggedIn":true,"email":"agy-elig@example.com","plan":"pro"}`),
+				}, nil
+			case "models":
+				return RunResult{
+					ExitCode: 0,
+					Stdout:   []byte(`{"models":[{"id":"gemini-2.5-pro","displayName":"Gemini 2.5 Pro"}]}`),
+				}, nil
+			default:
+				return RunResult{ExitCode: 1}, nil
+			}
+		}},
+	}
+
+	obs := p.Probe(context.Background(), ProbeRequest{
+		Account: account.Account{
+			AccountID:  "agy-elig",
+			Provider:   account.ProviderAgy,
+			Mode:       state.IsolationNative,
+			Generation: 2,
+		},
+		IncludeModels: true,
+		TTL:           5 * time.Minute,
+	})
+	if obs.Availability != AvailabilityError {
+		t.Fatalf("availability = %q, want %q", obs.Availability, AvailabilityError)
+	}
+	if len(obs.Windows) != 0 {
+		t.Fatalf("windows must be empty on usage error, got %+v", obs.Windows)
+	}
+	if obs.ObservedAt != nil {
+		t.Fatalf("ObservedAt must remain nil on usage error, got %v", obs.ObservedAt)
+	}
+	if !strings.Contains(obs.Error, "Eligibility check failed") || strings.Contains(obs.Error, "sk-agy-secret-token-123456") {
+		t.Fatalf("unexpected/leaky obs.Error: %q", obs.Error)
+	}
+	raw, _ := json.Marshal(obs)
+	if strings.Contains(string(raw), "agy-elig@example.com") {
+		t.Fatalf("raw email leaked in obs JSON: %s", raw)
+	}
+	if obs.AccountStatus == nil || obs.AccountStatus.AuthState != state.AuthLoggedIn {
+		t.Fatalf("expected AuthLoggedIn AccountStatus despite usage error, got %+v", obs.AccountStatus)
+	}
+	wantDigest := account.IdentityDigest(account.ProviderAgy, "agy-elig@example.com")
+	if obs.AccountStatus.IdentityDigest != wantDigest {
+		t.Fatalf("IdentityDigest = %q, want %q", obs.AccountStatus.IdentityDigest, wantDigest)
+	}
+	if len(obs.Models) != 1 || obs.Models[0].ID != "gemini-2.5-pro" {
+		t.Fatalf("expected populated models despite usage error, got %+v", obs.Models)
+	}
+	if len(seenArgs) != 3 {
+		t.Fatalf("expected 3 CLI calls (usage, login --status, models), got %v", seenArgs)
+	}
+}
+
+func TestObservation_JSONSelfDescribingModeAndTTLSeconds(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	p := &Prober{
+		Clock: func() time.Time { return now },
+		Runner: fakeRunner{fn: func(_ context.Context, _ RunSpec) (RunResult, error) {
+			return RunResult{
+				ExitCode: 0,
+				Stdout:   []byte(`{"loggedIn":true,"email":"c@example.com","authMethod":"claude.ai"}`),
+			}, nil
+		}},
+	}
+
+	for _, mode := range []state.IsolationMode{state.IsolationIsolated, state.IsolationNative} {
+		obs := p.Probe(context.Background(), ProbeRequest{
+			Account: account.Account{
+				AccountID:  "c-" + mode.String(),
+				Provider:   account.ProviderClaude,
+				Mode:       mode,
+				ProfileDir: filepath.Join(t.TempDir(), "p"),
+				Generation: 1,
+			},
+			TTL: 300 * time.Second,
+		})
+		if obs.Mode != mode || obs.TTL != 300*time.Second || obs.TTLSeconds != 300 {
+			t.Fatalf("obs fields = (mode=%v, ttl=%v, ttl_s=%d)", obs.Mode, obs.TTL, obs.TTLSeconds)
+		}
+
+		raw, err := json.Marshal(obs)
+		if err != nil {
+			t.Fatalf("json.Marshal(obs): %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("json.Unmarshal(map): %v", err)
+		}
+		if m["mode"] != mode.String() {
+			t.Fatalf("JSON mode = %v, want %q (raw=%s)", m["mode"], mode.String(), raw)
+		}
+		if m["ttl_seconds"] != float64(300) {
+			t.Fatalf("JSON ttl_seconds = %v, want 300", m["ttl_seconds"])
+		}
+		if _, hasRawTTL := m["ttl"]; hasRawTTL {
+			t.Fatalf("JSON must not contain raw nanosecond ttl key: %s", raw)
+		}
+		var roundTrip Observation
+		if err := json.Unmarshal(raw, &roundTrip); err != nil {
+			t.Fatalf("json.Unmarshal(Observation): %v", err)
+		}
+		if roundTrip.Mode != mode || roundTrip.TTLSeconds != 300 {
+			t.Fatalf("roundTrip mismatch: %+v", roundTrip)
+		}
+	}
+}

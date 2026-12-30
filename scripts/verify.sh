@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin"
+export PATH="/opt/homebrew/bin:/usr/local/go/bin:$HOME/go/bin:$PATH"
 
 FAST=0
 SKIP_LINT=0

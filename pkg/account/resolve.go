@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,7 +10,75 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
 
+// ResolveReadOnly builds the validated execution layout and minimal environment
+// for acct without creating, chmodding, or otherwise mutating any directories
+// on disk.
+func (m *Manager) ResolveReadOnly(ctx context.Context, acct Account) (ResolvedProfile, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ResolvedProfile{}, err
+		}
+	}
+	if err := validateAccountID(acct.AccountID); err != nil {
+		return ResolvedProfile{}, err
+	}
+	if !acct.Provider.Valid() {
+		return ResolvedProfile{}, fmt.Errorf("%w: %q", ErrUnsupportedProvider, acct.Provider)
+	}
+	if acct.Mode > state.IsolationNative {
+		return ResolvedProfile{}, fmt.Errorf("%w: invalid isolation mode %d", ErrInvalidInput, acct.Mode)
+	}
+	if capEntry := LookupModeCapability(acct.Provider, m.cfg.GOOS, acct.Mode); capEntry.Status == StatusUnsupported {
+		return ResolvedProfile{}, fmt.Errorf("%w: %s/%s (%s)", ErrUnsupportedCapability, acct.Provider, m.cfg.GOOS, capEntry.Notes)
+	}
+
+	be, hasBE, err := m.resolveBackendEnv(acct)
+	if err != nil {
+		return ResolvedProfile{}, err
+	}
+
+	if acct.Mode == state.IsolationNative {
+		raw := acct.ProfileDir
+		if raw == "" {
+			rel, relErr := nativeRelDir(acct.Provider)
+			if relErr != nil {
+				return ResolvedProfile{}, relErr
+			}
+			home, homeErr := os.UserHomeDir()
+			if homeErr != nil {
+				return ResolvedProfile{}, fmt.Errorf("account: resolve home dir: %w", homeErr)
+			}
+			raw = filepath.Join(home, rel)
+		}
+		canonicalDir, err := canonicalPath(raw)
+		if err != nil {
+			return ResolvedProfile{}, err
+		}
+		if acct.ProfileDir == "" {
+			acct.ProfileDir = canonicalDir
+		}
+		return ResolvedProfile{
+			Account:        acct,
+			IsolationScope: "native:" + string(acct.Provider),
+			VendorHome:     canonicalDir,
+		}, nil
+	}
+
+	if acct.ProfileDir == "" {
+		root, err := resolveHomeRoot(m.cfg.HomeRoot)
+		if err != nil {
+			return ResolvedProfile{}, err
+		}
+		acct.ProfileDir = filepath.Join(root, "engines", string(acct.Provider), acct.AccountID)
+	}
+	return m.resolveIsolatedWithMode(acct, be, hasBE, false)
+}
+
 func (m *Manager) resolveIsolated(acct Account, be BackendEnv, hasBE bool) (ResolvedProfile, error) {
+	return m.resolveIsolatedWithMode(acct, be, hasBE, true)
+}
+
+func (m *Manager) resolveIsolatedWithMode(acct Account, be BackendEnv, hasBE bool, createDirs bool) (ResolvedProfile, error) {
 	if acct.Provider == ProviderAgy {
 		if err := ValidateAgyAppDataRel(m.cfg.AgyAppDataRel); err != nil {
 			return ResolvedProfile{}, err
@@ -31,14 +100,19 @@ func (m *Manager) resolveIsolated(acct Account, be BackendEnv, hasBE bool) (Reso
 	if err := checkIsolatedLayoutNoSymlinks(rootBase, profileDir, acct.Provider); err != nil {
 		return ResolvedProfile{}, err
 	}
-	layout, err := ensureIsolatedDirs(rootBase, profileDir, acct.Provider)
+	var layout isolatedLayout
+	if createDirs {
+		layout, err = ensureIsolatedDirs(rootBase, profileDir, acct.Provider)
+	} else {
+		layout, err = computeIsolatedLayout(profileDir, acct.Provider)
+	}
 	if err != nil {
 		return ResolvedProfile{}, err
 	}
 
 	var grokSock, grokSockDir string
 	if acct.Provider == ProviderGrok {
-		grokSock, grokSockDir, err = resolveGrokLeaderSock(profileDir, layout.tmpDir)
+		grokSock, grokSockDir, err = resolveGrokLeaderSock(profileDir, layout.tmpDir, createDirs)
 		if err != nil {
 			return ResolvedProfile{}, err
 		}

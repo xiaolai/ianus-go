@@ -134,13 +134,15 @@ type Observation struct {
 	AccountID     string                 `json:"account_id"`
 	Provider      account.Provider       `json:"provider"`
 	Generation    int64                  `json:"generation"`
+	Mode          state.IsolationMode    `json:"mode"`
 	Source        Source                 `json:"source"`
 	Scope         Scope                  `json:"scope"`
 	ScopeKey      string                 `json:"scope_key"`
 	Availability  Availability           `json:"availability"`
 	ObservedAt    *time.Time             `json:"observed_at,omitempty"`
 	FetchedAt     time.Time              `json:"fetched_at"`
-	TTL           time.Duration          `json:"ttl"`
+	TTL           time.Duration          `json:"-"`
+	TTLSeconds    int64                  `json:"ttl_seconds,omitempty"`
 	Stale         bool                   `json:"stale"`
 	Windows       []QuotaWindow          `json:"windows"`
 	Models        []ModelInfo            `json:"models,omitempty"`
