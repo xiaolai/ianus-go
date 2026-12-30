@@ -479,3 +479,74 @@ func TestR1ReadOnlyV1AndAgyLockPathPropagation(t *testing.T) {
 		t.Fatalf("v1 DB user_version = %d err=%v, want 1", ver, err)
 	}
 }
+
+func TestR2OlderTimeoutPreservesFresherRecordMetadata(t *testing.T) {
+	ctx := context.Background()
+	clk := state.NewFakeClock(time.Unix(1767000000, 0).UTC())
+	home := t.TempDir()
+	lockPath := filepath.Join(t.TempDir(), "locks", "agy-auth.lock")
+
+	olderStarted := make(chan struct{})
+	releaseOlder := make(chan struct{})
+	var callNum atomic.Int32
+	runner := r1FakeRunner{fn: func(_ context.Context, _ quota.RunSpec) (quota.RunResult, error) {
+		if callNum.Add(1) == 1 {
+			close(olderStarted)
+			<-releaseOlder
+			return quota.RunResult{ExitCode: -1, Stderr: []byte("timed out")}, context.DeadlineExceeded
+		}
+		return quota.RunResult{ExitCode: 0, Stdout: r1AgyUsageJSON(82)}, nil
+	}}
+
+	cfg := DefaultConfig()
+	cfg.HomeDir = home
+	cfg.Clock = clk
+	cfg.AgyLockPath = lockPath
+	cfg.QuotaRunner = runner
+	rt, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rt.Close(ctx) }()
+
+	if _, err := rt.RegisterAccount(ctx, RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "r2-agy", Provider: account.ProviderAgy, Mode: state.IsolationNative, AuthState: state.AuthLoggedIn,
+		},
+	}); err != nil {
+		t.Fatalf("RegisterAccount: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, pErr := rt.ProbeAccount(ctx, "r2-agy", ProbeOptions{})
+		errCh <- pErr
+	}()
+	<-olderStarted
+
+	clk.Advance(10 * time.Second)
+	fresh, err := rt.ProbeAccount(ctx, "r2-agy", ProbeOptions{})
+	if err != nil || fresh.Availability != quota.AvailabilityObserved {
+		t.Fatalf("fresh probe = (%+v, %v)", fresh, err)
+	}
+
+	close(releaseOlder)
+	if pErr := <-errCh; pErr != nil {
+		t.Fatalf("older timeout probe returned err=%v", pErr)
+	}
+
+	snaps, err := rt.GetQuotaSnapshot(ctx, "r2-agy")
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("GetQuotaSnapshot = (%+v, %v)", snaps, err)
+	}
+	got := snaps[0]
+	if got.Availability != quota.AvailabilityObserved || got.Error != "" || got.Stale {
+		t.Fatalf("older timeout overwrote fresher metadata: %+v", got)
+	}
+	if len(got.Windows) == 0 || got.Windows[0].RemainingPct == nil || *got.Windows[0].RemainingPct != 82 {
+		t.Fatalf("older timeout clobbered fresher windows: %+v", got.Windows)
+	}
+	if got.Cooldown == nil || got.Cooldown.Kind != quota.CooldownTimeout {
+		t.Fatalf("expected monotonic TIMEOUT cooldown preserved, got: %+v", got.Cooldown)
+	}
+}

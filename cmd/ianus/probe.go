@@ -325,7 +325,7 @@ func probeEphemeralNative(ctx context.Context, lockHome string, filterProvider a
 
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = tmpDir
-	cfg.DBPath = filepath.Join(tmpDir, "probe.db")
+	cfg.DBPath = ":memory:"
 	cfg.AgyLockPath = filepath.Join(lockHome, "locks", "agy-auth.lock")
 	cfg.SkipStartupReconcile = true
 	cfg.QuotaRunner = runner

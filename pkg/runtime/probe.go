@@ -209,24 +209,38 @@ func (rt *Runtime) reduceActiveProbe(
 		}
 		dec = model.ApplyActiveProbe(curState, reqGen, obsNS, false, false, model.UnknownBP, lowBP)
 		if !dec.Applied {
-			dec = tDec
+			// Older timeout finished after a newer successful probe: keep the
+			// fresher record metadata (availability, fetched_at, ttl, error,
+			// windows, observed_at, stale) and persist only the monotonic cooldown.
+			if !tDec.Applied || !hasExisting || existing.Generation != acct.Generation {
+				if hasExisting && existing.Generation == acct.Generation {
+					return existing, rt.observationFromRecord(existing, acct.Provider, curState.Stale), false
+				}
+				return journal.AccountProbeRecord{}, obs, false
+			}
+			rec := existing
+			rec.CooldownKind = uint8(tDec.State.CooldownKind)
+			if tDec.State.CooldownUntil > 0 {
+				v := int64(tDec.State.CooldownUntil) //nolint:gosec // monotonic unix ns
+				rec.CooldownUntil = &v
+			} else {
+				rec.CooldownUntil = nil
+			}
+			rec.UpdatedAt = obs.FetchedAt.UTC().UnixNano()
+			return rec, rt.observationFromRecord(rec, acct.Provider, tDec.State.Stale), true
 		}
 	} else {
 		dec = model.ApplyActiveProbe(curState, reqGen, obsNS, obsOK, hasVal, remBP, lowBP)
 	}
 
-	if !dec.Applied && !isTimeout {
+	if !dec.Applied {
 		if hasExisting && existing.Generation == acct.Generation {
 			return existing, rt.observationFromRecord(existing, acct.Provider, curState.Stale), false
 		}
 		return journal.AccountProbeRecord{}, obs, false
 	}
 
-	nextState := curState
-	if dec.Applied {
-		nextState = dec.State
-	}
-	rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, existing, hasExisting, nextState, obsOK, ttl)
+	rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, existing, hasExisting, dec.State, obsOK, ttl)
 	return rec, mergedObs, true
 }
 

@@ -164,22 +164,25 @@ func TestMutateAccountProbeAtomicSkipGenFenceAndOnCommit(t *testing.T) {
 	// Successful commit redacts, inserts monotonic seq activity, and invokes onCommit after commit.
 	canary := "sk-proj-" + strings.Repeat("X", 24)
 	rem := int64(8000)
+	wantRec := AccountProbeRecord{
+		AccountID:    acct.AccountID,
+		Scope:        ProbeScopeAccount,
+		Generation:   1,
+		Source:       ProbeSourceCLIJSON,
+		Availability: ProbeAvailObserved,
+		ObservedAt:   clk.Now().UnixNano(),
+		HasSnapshot:  true,
+		WindowStatus: WindowAvailable,
+		RemainingBP:  &rem,
+		LastError:    "Bearer " + canary,
+	}
+	wantActs := []ActivityRecord{
+		{Level: LevelL1, Kind: "quota.observed", Payload: []byte(`{"note":"Bearer ` + canary + `"}`)},
+	}
 	var seenInCommit bool
 	saved, committed, persisted, err := store.MutateAccountProbe(ctx, acct.AccountID, ProbeScopeAccount, "", func(_ AccountProbeRecord, curGen int64, _ bool) (AccountProbeRecord, []ActivityRecord, bool, error) {
-		return AccountProbeRecord{
-			AccountID:    acct.AccountID,
-			Scope:        ProbeScopeAccount,
-			Generation:   curGen,
-			Source:       ProbeSourceCLIJSON,
-			Availability: ProbeAvailObserved,
-			ObservedAt:   clk.Now().UnixNano(),
-			HasSnapshot:  true,
-			WindowStatus: WindowAvailable,
-			RemainingBP:  &rem,
-			LastError:    "Bearer " + canary,
-		}, []ActivityRecord{
-			{Level: LevelL1, Kind: "quota.observed", Payload: []byte(`{"note":"Bearer ` + canary + `"}`)},
-		}, true, nil
+		wantRec.Generation = curGen
+		return wantRec, wantActs, true, nil
 	}, func(rec AccountProbeRecord, committedActs []ActivityRecord) {
 		got, found, gErr := store.GetAccountProbe(ctx, rec.AccountID, rec.Scope, rec.ScopeKey)
 		if gErr != nil || !found || got.RemainingBP == nil || *got.RemainingBP != 8000 {
