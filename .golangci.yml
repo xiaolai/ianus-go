@@ -135,6 +135,44 @@ linters:
               desc: "dialect/ must not depend on proc/"
             - pkg: "github.com/xiaolai/ianus-go/pkg/journal"
               desc: "dialect/ must not depend on journal/"
+        quota-model-purity:
+          files:
+            - "**/pkg/quota/model/*.go"
+            - "**/pkg/quota/model/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "os"
+              desc: "quota/model must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "os/exec"
+              desc: "quota/model must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "net"
+              desc: "quota/model must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "net/http"
+              desc: "quota/model must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "database/sql"
+              desc: "quota/model must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "io/fs"
+              desc: "quota/model must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "syscall"
+              desc: "quota/model must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "golang.org/x/sys"
+              desc: "quota/model must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "encoding/json"
+              desc: "quota/model must remain pure arithmetic/state transitions"
+        quota-isolation:
+          files:
+            - "**/pkg/quota/*.go"
+            - "!**/pkg/quota/model/*.go"
+            - "!$test"
+          deny:
+            - pkg: "database/sql"
+              desc: "quota/ must remain storage-free; journal/ owns SQLite"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/journal"
+              desc: "quota/ must not depend on journal/"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/runtime"
+              desc: "quota/ must not depend on runtime/"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/dialect"
+              desc: "quota/ must not depend on dialect/"
   exclusions:
     paths:
       - tests/consumer
