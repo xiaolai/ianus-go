@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,8 +18,47 @@ import (
 
 var wireFixtureEmailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 
+func findWireFixturesDir() (string, bool) {
+	candidates := []string{
+		filepath.Join("..", "..", "tests", "conformance", "testdata", "wire"),
+		filepath.Join("tests", "conformance", "testdata", "wire"),
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "tests", "conformance", "testdata", "wire"),
+			filepath.Join(exeDir, "..", "..", "tests", "conformance", "testdata", "wire"),
+		)
+	}
+	for _, c := range candidates {
+		abs, err := filepath.Abs(c)
+		if err != nil {
+			continue
+		}
+		if fi, err := os.Stat(abs); err == nil && fi.IsDir() {
+			return abs, true
+		}
+	}
+	return "", false
+}
+
+func insideRepoCheckout() bool {
+	for _, p := range []string{filepath.Join("..", "..", "go.mod"), "go.mod"} {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 func wireFixturesDir(t *testing.T) string {
 	t.Helper()
+	if dir, ok := findWireFixturesDir(); ok {
+		return dir
+	}
+	if !insideRepoCheckout() {
+		t.Skip("wire fixtures directory not present in standalone test binary run")
+	}
 	dir, err := filepath.Abs(filepath.Join("..", "..", "tests", "conformance", "testdata", "wire"))
 	if err != nil {
 		t.Fatalf("resolve wire fixtures dir: %v", err)
@@ -139,8 +179,16 @@ func TestCheckWireUnavailableAndReadOnly(t *testing.T) {
 
 func TestCheckWireVersionInputJSONRPCInitialize(t *testing.T) {
 	tmp := t.TempDir()
-	script := filepath.Join(tmp, "fake-claude-acp")
-	body := `#!/bin/sh
+	var script, body string
+	if goruntime.GOOS == "windows" {
+		script = filepath.Join(tmp, "fake-claude-acp.cmd")
+		body = "@echo off\r\n" +
+			`findstr /L /C:"\"method\":\"initialize\"" >nul` + "\r\n" +
+			"if errorlevel 1 exit /b 2\r\n" +
+			`echo {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"@zed-industries/claude-agent-acp","title":"Claude Agent","version":"0.23.1"},"authMethods":[]}}` + "\r\n"
+	} else {
+		script = filepath.Join(tmp, "fake-claude-acp")
+		body = `#!/bin/sh
 IFS= read -r line || exit 1
 case "$line" in
   *'"method":"initialize"'*)
@@ -151,12 +199,20 @@ case "$line" in
     ;;
 esac
 `
+	}
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil { //nolint:gosec // G306: test helper executable
 		t.Fatalf("write fake script: %v", err)
 	}
+	fixDir, ok := findWireFixturesDir()
+	if !ok {
+		if insideRepoCheckout() {
+			t.Fatalf("missing wire fixtures directory inside repo checkout")
+		}
+		t.Log("wire fixtures directory absent in standalone test binary run; verifying VersionInput only")
+	}
 	rep := runtime.CheckWire(context.Background(), runtime.WireCheckOptions{
 		Targets:         []string{"claude-acp"},
-		FixturesDir:     wireFixturesDir(t),
+		FixturesDir:     fixDir,
 		BinaryOverrides: map[string]string{"claude-acp": script},
 	})
 	if len(rep.Entries) != 1 {

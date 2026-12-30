@@ -1,8 +1,11 @@
-//go:build !darwin && !linux && !freebsd && !openbsd && !netbsd
+//go:build !darwin && !linux && !freebsd && !openbsd && !netbsd && !windows
 
 package sync
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
 const (
 	privateDirPerm  = 0o700
@@ -27,4 +30,12 @@ func hashRegularNoFollow(path string) (string, bool, bool, error) {
 
 func atomicWriteNoFollow(destPath string, _ []byte, _ string, _ bool, _ string, _ bool) error {
 	return fmt.Errorf("%w: %q", ErrUnsupportedPlatform, destPath)
+}
+
+func isReparsePath(_ string, fi os.FileInfo) (bool, error) {
+	return fi.Mode()&os.ModeSymlink != 0, nil
+}
+
+func isDirEntryReparse(_ string, de os.DirEntry) (bool, error) {
+	return de.Type()&os.ModeSymlink != 0, nil
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -150,7 +151,7 @@ func TestGrokLongHomeRootFallsBackToShortSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lstat fallback dir: %v", err)
 	}
-	if fi.Mode().Perm() != 0o700 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
 		t.Fatalf("fallback dir perm = %#o, want 0o700", fi.Mode().Perm())
 	}
 

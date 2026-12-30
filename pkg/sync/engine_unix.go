@@ -251,3 +251,11 @@ func syncDirBestEffort(dir string) {
 	_ = syscall.Fsync(fd)
 	_ = syscall.Close(fd)
 }
+
+func isReparsePath(_ string, fi os.FileInfo) (bool, error) {
+	return fi.Mode()&os.ModeSymlink != 0, nil
+}
+
+func isDirEntryReparse(_ string, de os.DirEntry) (bool, error) {
+	return de.Type()&os.ModeSymlink != 0, nil
+}

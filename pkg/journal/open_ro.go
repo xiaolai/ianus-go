@@ -97,10 +97,5 @@ func buildReadOnlyDSN(absPath string, busy time.Duration) string {
 	q.Add("_pragma", "busy_timeout("+strconv.FormatInt(busy.Milliseconds(), 10)+")")
 	q.Add("_pragma", "query_only(ON)")
 	q.Add("_pragma", "foreign_keys(ON)")
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: q.Encode(),
-	}
-	return u.String()
+	return sqliteFileURI(absPath, q)
 }

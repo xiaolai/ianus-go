@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -353,8 +354,10 @@ func TestCompactTruncatesWALAndPreservesConsistency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat db: %v", err)
 	}
-	if perm := dbInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("db perm after Compact = %o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := dbInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("db perm after Compact = %o, want 0600", perm)
+		}
 	}
 
 	var integrity string

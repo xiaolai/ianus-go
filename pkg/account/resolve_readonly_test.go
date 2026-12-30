@@ -223,6 +223,7 @@ func TestResolveReadOnlyZeroDiskMutation(t *testing.T) {
 	// Native mode returns Env: nil and canonical VendorHome without creating dir.
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	nativeRP, err := mgr.ResolveReadOnly(ctx, account.Account{
 		AccountID: "codex-native-ro",
 		Provider:  account.ProviderCodex,

@@ -57,7 +57,7 @@ func (w *windowsFileLock) Release() error {
 }
 
 func ensureLockDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // G703: caller-configured lock dir path.
 		return fmt.Errorf("account: mkdir lock dir %q: %w", dir, err)
 	}
 	return nil
@@ -116,20 +116,20 @@ func writeFileAtomicPrivate(target string, data []byte) error {
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
+		_ = os.Remove(tmp) //nolint:gosec // G703: cleaning up staging file created in lock dir.
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
+		_ = os.Remove(tmp) //nolint:gosec // G703: cleaning up staging file created in lock dir.
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
+		_ = os.Remove(tmp) //nolint:gosec // G703: cleaning up staging file created in lock dir.
 		return err
 	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	if err := os.Rename(tmp, target); err != nil { //nolint:gosec // G703: atomic marker replace within lock dir.
+		_ = os.Remove(tmp) //nolint:gosec // G703: cleaning up staging file created in lock dir.
 		return err
 	}
 	return nil

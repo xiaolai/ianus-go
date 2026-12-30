@@ -86,3 +86,7 @@ func verifyFDNoFollow(fd int, dir string, tighten bool) error {
 	}
 	return nil
 }
+
+func isReparsePath(_ string, fi os.FileInfo) (bool, error) {
+	return fi.Mode()&os.ModeSymlink != 0, nil
+}

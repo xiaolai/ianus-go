@@ -107,11 +107,13 @@ func TestSharedSwitchLockPermissionsAndHappyPath(t *testing.T) {
 		t.Fatalf("events = %s, want %s", gotEvents, wantEvents)
 	}
 
-	if fi, err := os.Stat(lockDir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("lockDir perm = %v (err=%v), want 0700", fi.Mode().Perm(), err)
-	}
-	if fi, err := os.Stat(lockPath); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("lockPath perm = %v (err=%v), want 0600", fi.Mode().Perm(), err)
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(lockDir); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("lockDir perm = %v (err=%v), want 0700", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Stat(lockPath); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("lockPath perm = %v (err=%v), want 0600", fi.Mode().Perm(), err)
+		}
 	}
 }
 
