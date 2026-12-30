@@ -9,6 +9,7 @@ import (
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
+	"github.com/xiaolai/ianus-go/pkg/state"
 	ianussync "github.com/xiaolai/ianus-go/pkg/sync"
 )
 
@@ -110,5 +111,75 @@ func TestRuntimePreviewAndSyncLifecycle(t *testing.T) {
 	// Provider mismatch for an existing account fails closed before any write.
 	if _, err := rt.SyncFromNative(ctx, ianussync.Request{Provider: account.ProviderClaude, AccountID: "acct-1", NativeDir: native}); !errors.Is(err, ianussync.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput on provider mismatch, got %v", err)
+	}
+}
+
+func TestRuntimeSyncRejectsCustomProfileDirAndNativeMode(t *testing.T) {
+	ctx := context.Background()
+	home := filepath.Join(t.TempDir(), "ianus-home")
+	native := filepath.Join(t.TempDir(), "native-codex")
+	if err := os.MkdirAll(native, 0o700); err != nil {
+		t.Fatalf("mkdir native: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(native, "AGENTS.md"), []byte("# Safe rules\n"), 0o600); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = home
+	cfg.SkipStartupReconcile = true
+	rt, err := runtime.Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("runtime.Open: %v", err)
+	}
+	defer func() { _ = rt.Close(ctx) }()
+
+	customProfile := filepath.Join(t.TempDir(), "custom-profile")
+	if _, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID:  "acct-custom",
+			Provider:   account.ProviderCodex,
+			Mode:       state.IsolationIsolated,
+			ProfileDir: customProfile,
+			AuthState:  state.AuthUnknown,
+		},
+	}); err != nil {
+		t.Fatalf("RegisterAccount custom: %v", err)
+	}
+	if _, err := rt.SyncFromNative(ctx, ianussync.Request{
+		Provider:  account.ProviderCodex,
+		AccountID: "acct-custom",
+		NativeDir: native,
+	}); !errors.Is(err, ianussync.ErrInvalidInput) {
+		t.Fatalf("custom ProfileDir SyncFromNative err = %v, want ErrInvalidInput", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(home, "engines", "codex", "acct-custom")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("custom ProfileDir mismatch created default dest dir: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(customProfile, "AGENTS.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("custom ProfileDir mismatch wrote AGENTS.md into custom profile: %v", statErr)
+	}
+
+	nativeProfile := filepath.Join(t.TempDir(), "native-profile")
+	if _, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID:  "acct-native",
+			Provider:   account.ProviderCodex,
+			Mode:       state.IsolationNative,
+			ProfileDir: nativeProfile,
+			AuthState:  state.AuthUnknown,
+		},
+	}); err != nil {
+		t.Fatalf("RegisterAccount native: %v", err)
+	}
+	if _, err := rt.SyncFromNative(ctx, ianussync.Request{
+		Provider:  account.ProviderCodex,
+		AccountID: "acct-native",
+		NativeDir: native,
+	}); !errors.Is(err, ianussync.ErrInvalidInput) {
+		t.Fatalf("native-mode SyncFromNative err = %v, want ErrInvalidInput", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(home, "engines", "codex", "acct-native")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("native-mode account sync created default dest dir: %v", statErr)
 	}
 }

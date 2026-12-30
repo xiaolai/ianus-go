@@ -16,6 +16,8 @@ import (
 type memCheckpoints struct {
 	data    map[string]sync.Checkpoint
 	saveErr error
+	onGet   func(call int, id string)
+	gets    int
 }
 
 func newMemCheckpoints() *memCheckpoints {
@@ -23,6 +25,10 @@ func newMemCheckpoints() *memCheckpoints {
 }
 
 func (m *memCheckpoints) GetCheckpoint(_ context.Context, id string) (sync.Checkpoint, bool, error) {
+	m.gets++
+	if m.onGet != nil {
+		m.onGet(m.gets, id)
+	}
 	cp, ok := m.data[id]
 	return cp, ok, nil
 }
@@ -306,5 +312,155 @@ func TestSyncOverlapSymlinkOversizeAndNativeUnmodified(t *testing.T) {
 	entries, err := os.ReadDir(claudeNative)
 	if err != nil || len(entries) != 4 {
 		t.Fatalf("native dir entries mutated: %d (err=%v)", len(entries), err)
+	}
+}
+
+func assertNoStageFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	for _, de := range entries {
+		if strings.HasPrefix(de.Name(), ".ianus-stage-") {
+			t.Fatalf("leftover stage file in %s: %s", dir, de.Name())
+		}
+	}
+}
+
+func TestSyncConcurrentDestModifyAndCreateConflict(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("concurrent_modify", func(t *testing.T) {
+		root := t.TempDir()
+		nativeDir := filepath.Join(root, "native-codex")
+		homeRoot := filepath.Join(root, "home")
+		cps := newMemCheckpoints()
+
+		writeFile(t, filepath.Join(nativeDir, "AGENTS.md"), "v1\n", 0o644)
+		writeFile(t, filepath.Join(nativeDir, "config.toml"), "model = \"gpt-5\"\n", 0o644)
+
+		req := sync.Request{
+			Provider:    account.ProviderCodex,
+			AccountID:   "acct-race-mod",
+			NativeDir:   nativeDir,
+			HomeRoot:    homeRoot,
+			Checkpoints: cps,
+		}
+		res1, err := sync.Sync(ctx, req)
+		if err != nil || res1.Copied != 2 {
+			t.Fatalf("initial Sync = (%+v, %v)", res1, err)
+		}
+
+		// Update AGENTS.md so the plan schedules ActionUpdate (destExists=true).
+		writeFile(t, filepath.Join(nativeDir, "AGENTS.md"), "v2-from-source\n", 0o644)
+		destAgents := filepath.Join(res1.DestRoot, "AGENTS.md")
+		cps.gets = 0
+		cps.onGet = func(call int, _ string) {
+			if call == 2 {
+				writeFile(t, destAgents, "concurrent-dest-edit\n", 0o600)
+			}
+		}
+
+		res2, err := sync.Sync(ctx, req)
+		if !errors.Is(err, sync.ErrConflict) {
+			t.Fatalf("concurrent modify err = %v, want ErrConflict", err)
+		}
+		if res2.Conflicts != 1 {
+			t.Fatalf("concurrent modify conflicts = %d, want 1", res2.Conflicts)
+		}
+		got, rErr := os.ReadFile(destAgents) //nolint:gosec // G304: test temp dir path
+		if rErr != nil || string(got) != "concurrent-dest-edit\n" {
+			t.Fatalf("dest overwritten: got=%q err=%v", got, rErr)
+		}
+		assertNoStageFiles(t, res1.DestRoot)
+
+		cps.onGet = nil
+		req.Force = true
+		res3, err := sync.Sync(ctx, req)
+		if err != nil || res3.Updated != 1 {
+			t.Fatalf("Force sync after conflict = (%+v, %v)", res3, err)
+		}
+	})
+
+	t.Run("concurrent_create", func(t *testing.T) {
+		root := t.TempDir()
+		nativeDir := filepath.Join(root, "native-codex")
+		homeRoot := filepath.Join(root, "home")
+		cps := newMemCheckpoints()
+
+		writeFile(t, filepath.Join(nativeDir, "AGENTS.md"), "from-source\n", 0o644)
+		writeFile(t, filepath.Join(nativeDir, "config.toml"), "model = \"gpt-5\"\n", 0o644)
+		destRoot := filepath.Join(homeRoot, "engines", string(account.ProviderCodex), "acct-race-new")
+		destAgents := filepath.Join(destRoot, "AGENTS.md")
+
+		cps.onGet = func(call int, _ string) {
+			if call == 2 {
+				writeFile(t, destAgents, "concurrently-created\n", 0o600)
+			}
+		}
+
+		res, err := sync.Sync(ctx, sync.Request{
+			Provider:    account.ProviderCodex,
+			AccountID:   "acct-race-new",
+			NativeDir:   nativeDir,
+			HomeRoot:    homeRoot,
+			Checkpoints: cps,
+		})
+		if !errors.Is(err, sync.ErrConflict) {
+			t.Fatalf("concurrent create err = %v, want ErrConflict", err)
+		}
+		if res.Conflicts != 1 {
+			t.Fatalf("concurrent create conflicts = %d, want 1", res.Conflicts)
+		}
+		got, rErr := os.ReadFile(destAgents) //nolint:gosec // G304: test temp dir path
+		if rErr != nil || string(got) != "concurrently-created\n" {
+			t.Fatalf("concurrently created dest overwritten: got=%q err=%v", got, rErr)
+		}
+		assertNoStageFiles(t, destRoot)
+	})
+}
+
+func TestSyncProviderGeminiAllowlist(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	nativeDir := filepath.Join(root, "native-gemini")
+	homeRoot := filepath.Join(root, "home")
+
+	writeFile(t, filepath.Join(nativeDir, "settings.json"), "{\"theme\":\"dark\"}\n", 0o644)
+	writeFile(t, filepath.Join(nativeDir, "GEMINI.md"), "# Gemini notes\n", 0o644)
+	writeFile(t, filepath.Join(nativeDir, "skills/review.md"), "# Skill\n", 0o644)
+	writeFile(t, filepath.Join(nativeDir, "commands/run.md"), "# Cmd\n", 0o644)
+	writeFile(t, filepath.Join(nativeDir, "oauth_creds.json"), "{\"refresh_token\":\"1//nope\"}\n", 0o600)
+	writeFile(t, filepath.Join(nativeDir, "auth.json"), "{\"token\":\"nope\"}\n", 0o600)
+	writeFile(t, filepath.Join(nativeDir, "cache/tmp.dat"), "ignored\n", 0o644)
+
+	res, err := sync.Sync(ctx, sync.Request{
+		Provider:  account.ProviderGemini,
+		AccountID: "gem-1",
+		NativeDir: nativeDir,
+		HomeRoot:  homeRoot,
+	})
+	if err != nil {
+		t.Fatalf("gemini Sync: %v", err)
+	}
+	if res.Copied != 4 || res.Denied != 2 {
+		t.Fatalf("gemini Sync counts = %+v, want Copied=4 Denied=2", res)
+	}
+	for _, rel := range []string{"settings.json", "GEMINI.md", "skills/review.md", "commands/run.md"} {
+		if it := findItem(t, res.Items, rel); it.Action != sync.ActionCopy {
+			t.Fatalf("%s = %+v, want copy", rel, it)
+		}
+		if _, err := os.Stat(filepath.Join(res.DestRoot, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("expected %s copied to dest: %v", rel, err)
+		}
+	}
+	for _, secretRel := range []string{"oauth_creds.json", "auth.json"} {
+		if it := findItem(t, res.Items, secretRel); it.Action != sync.ActionDeny || it.Reason != sync.ReasonSecretPath {
+			t.Fatalf("%s = %+v, want deny/secret_path", secretRel, it)
+		}
+	}
+	if it := findItem(t, res.Items, "cache"); it.Action != sync.ActionSkipPolicy {
+		t.Fatalf("cache = %+v, want skip_policy", it)
 	}
 }

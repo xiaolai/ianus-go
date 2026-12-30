@@ -50,6 +50,7 @@ func (rt *Runtime) reserveServerSessionSlot(ctx context.Context, serverID string
 	rt.mu.Unlock()
 
 	return func() {
+		rt.sessionCapMu.Lock()
 		rt.mu.Lock()
 		if cur := rt.inflightSessions[serverID]; cur <= 1 {
 			delete(rt.inflightSessions, serverID)
@@ -57,6 +58,7 @@ func (rt *Runtime) reserveServerSessionSlot(ctx context.Context, serverID string
 			rt.inflightSessions[serverID] = cur - 1
 		}
 		rt.mu.Unlock()
+		rt.sessionCapMu.Unlock()
 	}, nil
 }
 

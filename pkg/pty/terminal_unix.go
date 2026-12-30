@@ -187,6 +187,34 @@ func Run(ctx context.Context, opts Options) (int, error) {
 		return -1, err
 	}
 
+	var (
+		stdinWG   sync.WaitGroup
+		wakeR     *os.File
+		wakeW     *os.File
+		closeWake sync.Once
+	)
+	stopStdin := func() {
+		closeWake.Do(func() {
+			if wakeW != nil {
+				_ = wakeW.Close()
+			}
+		})
+	}
+	if srcFile, ok := opts.Stdin.(*os.File); ok && srcFile != nil {
+		var pErr error
+		wakeR, wakeW, pErr = os.Pipe()
+		if pErr != nil {
+			_ = term.Close()
+			return -1, fmt.Errorf("pty: create stdin wake pipe: %w", pErr)
+		}
+		stdinWG.Add(1)
+		go func() {
+			defer stdinWG.Done()
+			defer func() { _ = wakeR.Close() }()
+			copyStdinFile(ctx, term, srcFile, wakeR)
+		}()
+	}
+
 	stdout := opts.Stdout
 	if stdout == nil {
 		stdout = io.Discard
@@ -198,10 +226,14 @@ func Run(ctx context.Context, opts Options) (int, error) {
 	}()
 
 	if opts.Stdin != nil {
-		go copyStdinBounded(ctx, term, opts.Stdin)
+		if _, isFile := opts.Stdin.(*os.File); !isFile {
+			go copyStdinReader(ctx, term, opts.Stdin)
+		}
 	}
 
 	code, waitErr := term.Wait()
+	stopStdin()
+	stdinWG.Wait()
 	drainTimer := time.NewTimer(stdoutDrainGrace)
 	select {
 	case <-outDone:
@@ -231,29 +263,6 @@ func LoginInteractive(ctx context.Context, req LoginRequest) (LoginResult, error
 		Cancelled: cancelled,
 		Duration:  time.Since(start),
 	}, err
-}
-
-func copyStdinBounded(ctx context.Context, term *Terminal, src io.Reader) {
-	buf := make([]byte, stdinCopyBufBytes)
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		select {
-		case <-term.done:
-			return
-		default:
-		}
-		n, rErr := src.Read(buf)
-		if n > 0 {
-			if _, wErr := term.Write(buf[:n]); wErr != nil {
-				return
-			}
-		}
-		if rErr != nil {
-			return
-		}
-	}
 }
 
 func buildScrubbedEnv(env []string, term string) []string {

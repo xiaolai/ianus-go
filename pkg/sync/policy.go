@@ -107,6 +107,16 @@ var providerPolicies = map[account.Provider]providerPolicy{
 			"todos/",
 		},
 	},
+	account.ProviderGemini: {
+		allowFiles: toSet(
+			"settings.json",
+			"GEMINI.md",
+		),
+		allowDirs: []string{
+			"skills/",
+			"commands/",
+		},
+	},
 }
 
 var deniedSecretTokens = map[string]struct{}{

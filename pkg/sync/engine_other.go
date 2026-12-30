@@ -25,6 +25,6 @@ func hashRegularNoFollow(path string) (string, bool, bool, error) {
 	return "", false, false, fmt.Errorf("%w: %q", ErrUnsupportedPlatform, path)
 }
 
-func atomicWriteNoFollow(destPath string, _ []byte, _ string) error {
+func atomicWriteNoFollow(destPath string, _ []byte, _ string, _ bool, _ string, _ bool) error {
 	return fmt.Errorf("%w: %q", ErrUnsupportedPlatform, destPath)
 }

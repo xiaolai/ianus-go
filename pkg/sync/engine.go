@@ -29,6 +29,8 @@ type plannedEntry struct {
 	item         Item
 	data         []byte
 	destPath     string
+	destExists   bool
+	destDigest   string
 	srcPathHash  string
 	destPathHash string
 	hasCP        bool
@@ -140,7 +142,17 @@ func Sync(ctx context.Context, req Request) (Result, error) {
 			if err := ensureDirTreeNoFollow(rp.destRoot, filepath.Dir(e.destPath)); err != nil {
 				return res, err
 			}
-			if err := atomicWriteNoFollow(e.destPath, e.data, e.item.SourceDigest); err != nil {
+			if err := atomicWriteNoFollow(e.destPath, e.data, e.item.SourceDigest, e.destExists, e.destDigest, req.Force); err != nil {
+				if errors.Is(err, ErrConflict) {
+					e.item.Action = ActionConflict
+					if e.destExists {
+						e.item.Reason = ReasonDestModified
+					} else {
+						e.item.Reason = ReasonDestUnverified
+					}
+					res.Conflicts++
+					res.Items = append(res.Items, e.item)
+				}
 				return res, err
 			}
 			if err := saveCheckpoint(ctx, req, e); err != nil {

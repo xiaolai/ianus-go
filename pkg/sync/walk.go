@@ -174,6 +174,8 @@ func evaluateAllowedFile(
 			Size:         size,
 		},
 		destPath:     destPath,
+		destExists:   destExists,
+		destDigest:   destDigest,
 		srcPathHash:  srcHash,
 		destPathHash: destHash,
 		hasCP:        hasCP,

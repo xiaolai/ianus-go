@@ -378,3 +378,101 @@ func TestClaudeDialectSelectionAndGeminiProbe(t *testing.T) {
 	}
 	_ = slices.Contains([]string{}, "")
 }
+
+type stressStartDialect struct {
+	forkStubDialect
+}
+
+func (d *stressStartDialect) Attach(_ context.Context, _ dialect.Transport, cb dialect.Callbacks, _ dialect.AttachOptions) (dialect.SessionClient, error) {
+	d.attachCnt.Add(1)
+	return &stressStartClient{
+		forkStubClient: forkStubClient{
+			stubClient: stubClient{d: &d.stubDialect, cb: cb},
+			fd:         &d.forkStubDialect,
+		},
+	}, nil
+}
+
+type stressStartClient struct {
+	forkStubClient
+}
+
+func (c *stressStartClient) StartSession(ctx context.Context, req dialect.StartSessionRequest) (string, error) {
+	time.Sleep(time.Millisecond)
+	return c.forkStubClient.StartSession(ctx, req)
+}
+
+func (c *stressStartClient) ForkSession(ctx context.Context, req dialect.ForkSessionRequest) (string, error) {
+	time.Sleep(time.Millisecond)
+	return c.forkStubClient.ForkSession(ctx, req)
+}
+
+func TestMaxSessionsPerServerOneConcurrentStress(t *testing.T) {
+	ctx := t.Context()
+	d := &stressStartDialect{
+		forkStubDialect: forkStubDialect{
+			stubDialect:   stubDialect{id: dialect.DialectACP, provider: dialect.ProviderAgy},
+			forkSupported: true,
+		},
+	}
+	rt := openStubRuntime(t, &d.stubDialect, 64)
+	rt.registry = dialect.NewRegistry(d)
+	rt.cfg.MaxSessionsPerServer = map[dialect.DialectID]int{dialect.DialectACP: 1}
+	defer func() { _ = rt.Close(context.Background()) }()
+
+	acct, err := rt.RegisterAccount(ctx, RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "cap-stress", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		rounds  = 20
+		workers = 12
+	)
+	for round := range rounds {
+		var (
+			wg      sync.WaitGroup
+			mu      sync.Mutex
+			opened  []Session
+			capErrs int
+			startCh = make(chan struct{})
+		)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				s, oErr := rt.OpenSession(ctx, OpenSessionRequest{AccountID: acct.AccountID, CWD: "/tmp"})
+				mu.Lock()
+				defer mu.Unlock()
+				if oErr == nil {
+					opened = append(opened, s)
+				} else if errors.Is(oErr, ErrServerCapacityExceeded) {
+					capErrs++
+				} else {
+					t.Errorf("round %d unexpected OpenSession err: %v", round, oErr)
+				}
+			}()
+		}
+		close(startCh)
+		wg.Wait()
+
+		if len(opened) != 1 || capErrs != workers-1 {
+			t.Fatalf("round %d: opened=%d capErrs=%d, want 1 and %d", round, len(opened), capErrs, workers-1)
+		}
+		active, err := rt.store.CountActiveSessionsForServer(ctx, opened[0].ServerID)
+		if err != nil {
+			t.Fatalf("round %d CountActiveSessionsForServer: %v", round, err)
+		}
+		if active != 1 {
+			t.Fatalf("round %d active sessions = %d, want 1", round, active)
+		}
+		if err := rt.CloseSession(ctx, opened[0].SessionID); err != nil {
+			t.Fatalf("round %d CloseSession: %v", round, err)
+		}
+	}
+}

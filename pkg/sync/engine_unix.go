@@ -134,9 +134,10 @@ func hashRegularNoFollow(path string) (digest string, exists bool, nonRegular bo
 
 // atomicWriteNoFollow stages data into a unique 0o600 temp file inside
 // filepath.Dir(destPath), verifies its SHA-256 via seek+readback on the open
-// descriptor, fsyncs the file, atomically renames onto destPath, and fsyncs
-// the parent directory.
-func atomicWriteNoFollow(destPath string, data []byte, expectedDigest string) error {
+// descriptor, fsyncs the file, atomically publishes onto destPath (re-hashing
+// existing files or using link-based no-replace for new files when !force), and
+// fsyncs the parent directory.
+func atomicWriteNoFollow(destPath string, data []byte, expectedDigest string, destExists bool, plannedDestDigest string, force bool) error {
 	dir := filepath.Dir(destPath)
 	if err := verifyDirNoFollow(dir); err != nil {
 		return err
@@ -181,17 +182,47 @@ func atomicWriteNoFollow(destPath string, data []byte, expectedDigest string) er
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("sync: close stage file %q: %w", tmpPath, err)
 	}
-	// Avoid double close in defer while still cleaning up if rename fails.
+	// Avoid double close in defer while still cleaning up if publish fails.
 	cleanup = false
-	if err := rejectDestSymlink(destPath); err != nil {
+	if err := publishStagedNoFollow(tmpPath, destPath, destExists, plannedDestDigest, force); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
+	syncDirBestEffort(dir)
+	return nil
+}
+
+func publishStagedNoFollow(tmpPath, destPath string, destExists bool, plannedDestDigest string, force bool) error {
+	if !force && !destExists {
+		if err := rejectDestSymlink(destPath); err != nil {
+			return err
+		}
+		if err := os.Link(tmpPath, destPath); err != nil {
+			if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
+				return fmt.Errorf("%w: destination %q created concurrently during sync", ErrConflict, destPath)
+			}
+			return fmt.Errorf("sync: link %q -> %q: %w", tmpPath, destPath, err)
+		}
 		_ = os.Remove(tmpPath)
+		return nil
+	}
+	if !force && destExists {
+		curDigest, curExists, curNonRegular, err := hashRegularNoFollow(destPath)
+		if err != nil {
+			return err
+		}
+		if curNonRegular {
+			return fmt.Errorf("%w: destination %q is not a regular file", ErrInvalidInput, destPath)
+		}
+		if !curExists || curDigest != plannedDestDigest {
+			return fmt.Errorf("%w: destination %q modified concurrently during sync", ErrConflict, destPath)
+		}
+	} else if err := rejectDestSymlink(destPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
 		return fmt.Errorf("sync: rename %q -> %q: %w", tmpPath, destPath, err)
 	}
-	syncDirBestEffort(dir)
 	return nil
 }
 
