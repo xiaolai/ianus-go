@@ -138,6 +138,10 @@ func extractProxySecrets(cfg ProxyConfig) []string {
 		if raw == "" {
 			continue
 		}
+		if rawUser, rawPass, ok := rawURLUserinfo(raw); ok {
+			add(rawUser)
+			add(rawPass)
+		}
 		if u, err := url.Parse(raw); err == nil && u.User != nil {
 			add(u.User.String())
 			if p, ok := u.User.Password(); ok {
@@ -146,4 +150,24 @@ func extractProxySecrets(cfg ProxyConfig) []string {
 		}
 	}
 	return out
+}
+
+func rawURLUserinfo(raw string) (userinfo, password string, ok bool) {
+	_, rest, found := strings.Cut(raw, "://")
+	if !found {
+		return "", "", false
+	}
+	authority := rest
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		authority = rest[:idx]
+	}
+	at := strings.LastIndexByte(authority, '@')
+	if at <= 0 {
+		return "", "", false
+	}
+	userinfo = authority[:at]
+	if _, p, hasPass := strings.Cut(userinfo, ":"); hasPass {
+		password = p
+	}
+	return userinfo, password, true
 }

@@ -20,7 +20,7 @@ import (
 func TestOpenRejectsInvalidProxyBeforeCreatingDB(t *testing.T) {
 	ctx := context.Background()
 	cases := []account.ProxyConfig{
-		{HTTPProxy: "ftp://user:secret@127.0.0.1:21"},
+		{HTTPProxy: "ftp://user:secret@127.0.0.1:21"}, //nolint:gosec // G101: synthetic test URL
 		{HTTPSProxy: "https://"},
 		{ALLProxy: "socks5://127.0.0.1:1080\n"},
 		{NoProxy: "localhost\x00"},
@@ -37,6 +37,17 @@ func TestOpenRejectsInvalidProxyBeforeCreatingDB(t *testing.T) {
 		if _, statErr := os.Stat(filepath.Join(home, "runtime.db")); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("runtime.Open(%+v) created runtime.db (stat err=%v)", proxyCfg, statErr)
 		}
+	}
+	t.Setenv("HTTPS_PROXY", "ftp://proxy.invalid:8080")
+	home := t.TempDir()
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = home
+	cfg.Proxy = account.ProxyConfig{InheritHost: true}
+	if rt, err := runtime.Open(ctx, cfg); !errors.Is(err, account.ErrInvalidProxyConfig) || rt != nil {
+		t.Fatalf("runtime.Open(invalid inherited) = (%v, %v), want ErrInvalidProxyConfig", rt, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(home, "runtime.db")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("runtime.Open(invalid inherited) created runtime.db (stat err=%v)", statErr)
 	}
 }
 

@@ -60,7 +60,8 @@ type Runtime struct {
 // router, warm process pool, dialect registry, and runs startup crash recovery.
 func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 	cfg = normalizeConfig(cfg)
-	if err := account.ValidateProxyConfig(cfg.Proxy); err != nil {
+	_, initialProxySecrets, err := account.ResolveProxyEnv(cfg.Proxy, os.Environ())
+	if err != nil {
 		return nil, err
 	}
 	if cfg.HomeDir == "" {
@@ -75,14 +76,14 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 
 	redactor := activity.NewRedactor()
+	for _, s := range initialProxySecrets {
+		redactor.RegisterSecret(s)
+	}
 	jOpts := journal.Options{
 		Clock:  cfg.Clock,
 		Redact: redactor.RedactText,
 	}
-	var (
-		store *journal.Store
-		err   error
-	)
+	var store *journal.Store
 	if cfg.ReadOnly {
 		store, err = journal.OpenReadOnly(cfg.DBPath, jOpts) //nolint:contextcheck // journal.OpenReadOnly does not take a context
 		cfg.SkipStartupReconcile = true

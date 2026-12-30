@@ -82,6 +82,25 @@ func TestProxyResolveEnvDefaultAndInheritAndOverride(t *testing.T) {
 	if err != nil || env != nil || secrets != nil {
 		t.Fatalf("empty host ResolveProxyEnv = (%v, %v, %v)", env, secrets, err)
 	}
+
+	// Percent-encoded credentials register raw, canonical, and decoded forms.
+	_, encSecrets, err := account.ResolveProxyEnv(account.ProxyConfig{
+		HTTPSProxy: "http://alice:pa%2fss@127.0.0.1:7890", //nolint:gosec // G101: synthetic test URL
+	}, nil)
+	if err != nil {
+		t.Fatalf("encoded ResolveProxyEnv err: %v", err)
+	}
+	wantEnc := map[string]bool{"alice:pa%2fss": false, "pa%2fss": false, "alice:pa%2Fss": false, "pa/ss": false}
+	for _, s := range encSecrets {
+		if _, ok := wantEnc[s]; ok {
+			wantEnc[s] = true
+		}
+	}
+	for k, seen := range wantEnc {
+		if !seen {
+			t.Fatalf("missing secret form %q in %v", k, encSecrets)
+		}
+	}
 }
 
 func TestProxyValidationFailClosed(t *testing.T) {
@@ -89,7 +108,7 @@ func TestProxyValidationFailClosed(t *testing.T) {
 		name string
 		cfg  account.ProxyConfig
 	}{
-		{"ftp scheme", account.ProxyConfig{HTTPProxy: "ftp://user:supersecret@127.0.0.1:21"}},
+		{"ftp scheme", account.ProxyConfig{HTTPProxy: "ftp://user:supersecret@127.0.0.1:21"}}, //nolint:gosec // G101: synthetic test URL
 		{"uppercase scheme", account.ProxyConfig{HTTPSProxy: "HTTP://127.0.0.1:7890"}},
 		{"missing host", account.ProxyConfig{ALLProxy: "socks5://"}},
 		{"port only host", account.ProxyConfig{HTTPProxy: "http://:7890"}},
