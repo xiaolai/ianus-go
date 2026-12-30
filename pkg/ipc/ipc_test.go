@@ -25,13 +25,41 @@ func TestMain(m *testing.M) {
 type fakeHandler struct {
 	mu          sync.Mutex
 	pingCalls   atomic.Int32
+	pingFn      func(ctx context.Context) (PingResult, error)
 	lastProbe   ProbeRequest
 	lastCancel  CancelTurnRequest
 	subscribeFn func(ctx context.Context, req SubscribeRequest) (<-chan Event, error)
 }
 
-func (f *fakeHandler) Ping(context.Context) (PingResult, error) {
+type fakeTurnHandler struct {
+	*fakeHandler
+	runTurnFn func(ctx context.Context, req RunTurnRequest) (RunTurnResult, error)
+}
+
+func (f *fakeTurnHandler) RunTurn(ctx context.Context, req RunTurnRequest) (RunTurnResult, error) {
+	if f.runTurnFn != nil {
+		return f.runTurnFn(ctx, req)
+	}
+	return RunTurnResult{
+		TurnID:          "turn-1",
+		SessionID:       "sess-1",
+		State:           "completed",
+		CommittedOutput: true,
+		Summary:         "ok:" + req.Prompt,
+		StopReason:      "end_turn",
+		Result: RunTurnOutcome{
+			Status:     "completed",
+			Summary:    "ok:" + req.Prompt,
+			StopReason: "end_turn",
+		},
+	}, nil
+}
+
+func (f *fakeHandler) Ping(ctx context.Context) (PingResult, error) {
 	f.pingCalls.Add(1)
+	if f.pingFn != nil {
+		return f.pingFn(ctx)
+	}
 	return PingResult{
 		OK:        true,
 		Version:   "1.0.0-test",
@@ -146,13 +174,38 @@ func TestRoundTripMethodsAndPermissions(t *testing.T) {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sockDir := filepath.Join(dir, "run")
-	if err := os.MkdirAll(sockDir, 0o755); err != nil { //nolint:gosec // Intentionally loose dir mode to verify tightening to 0700.
-		t.Fatalf("MkdirAll: %v", err)
+
+	// Pre-existing 0755 directory must be rejected WITHOUT calling os.Chmod on it.
+	looseDir := filepath.Join(dir, "loose")
+	if err := os.MkdirAll(looseDir, 0o755); err != nil { //nolint:gosec // Intentionally loose dir mode to verify rejection without chmod.
+		t.Fatalf("MkdirAll looseDir: %v", err)
 	}
+	if err := os.Chmod(looseDir, 0o755); err != nil { //nolint:gosec // Ensure exact 0755 regardless of umask.
+		t.Fatalf("Chmod looseDir: %v", err)
+	}
+	looseSrv, err := NewServer(ServerConfig{
+		SocketPath: filepath.Join(looseDir, "daemon.sock"),
+		Handler:    &fakeHandler{},
+	})
+	if err != nil {
+		t.Fatalf("NewServer looseDir: %v", err)
+	}
+	if err := looseSrv.Listen(ctx); !errors.Is(err, ErrInvalidSocketPath) {
+		t.Fatalf("Listen on 0755 dir err = %v, want ErrInvalidSocketPath", err)
+	}
+	looseInfo, err := os.Stat(looseDir)
+	if err != nil {
+		t.Fatalf("stat looseDir: %v", err)
+	}
+	if perm := looseInfo.Mode().Perm(); perm != 0o755 {
+		t.Fatalf("looseDir perm mutated to %o, want 0755 untouched", perm)
+	}
+
+	// Newly-created missing parent directory gets 0700.
+	sockDir := filepath.Join(dir, "run")
 	sockPath := filepath.Join(sockDir, "daemon.sock")
 
-	h := &fakeHandler{}
+	h := &fakeTurnHandler{fakeHandler: &fakeHandler{}}
 	startTestServer(t, ServerConfig{SocketPath: sockPath, Handler: h})
 
 	dirInfo, err := os.Stat(sockDir)
@@ -198,6 +251,14 @@ func TestRoundTripMethodsAndPermissions(t *testing.T) {
 	}
 	if len(probeRes.Observations) != 1 || probeRes.Observations[0].RemainingBP == nil || *probeRes.Observations[0].RemainingBP != 8500 {
 		t.Fatalf("unexpected ProbeResult: %+v", probeRes)
+	}
+
+	turnRes, err := cli.RunTurn(ctx, RunTurnRequest{Provider: "agy", Prompt: "hello"})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if turnRes.TurnID != "turn-1" || turnRes.State != "completed" || turnRes.Summary != "ok:hello" {
+		t.Fatalf("unexpected RunTurnResult: %+v", turnRes)
 	}
 
 	cancelRes, err := cli.CancelTurn(ctx, "turn-99")
@@ -587,5 +648,157 @@ func TestSubscribeCancelAndSocketPathBoundary(t *testing.T) {
 	case <-canceledCh:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for server subscription context cancellation")
+	}
+}
+
+func TestClientCallUnblockedByConcurrentClose(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	h := &fakeHandler{
+		pingFn: func(ctx context.Context) (PingResult, error) {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return PingResult{OK: true}, nil
+		},
+	}
+	sockPath := shortSocketPath(t, "stalled.sock")
+	startTestServer(t, ServerConfig{SocketPath: sockPath, Handler: h})
+
+	cli, err := Dial(context.Background(), sockPath)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+
+	pingDone := make(chan error, 1)
+	go func() {
+		_, pErr := cli.Ping(context.Background())
+		pingDone <- pErr
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stalled Ping handler entry")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- cli.Close()
+	}()
+
+	select {
+	case cErr := <-closeDone:
+		if cErr != nil {
+			t.Fatalf("cli.Close() error: %v", cErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cli.Close() blocked behind stalled Ping call")
+	}
+
+	select {
+	case pErr := <-pingDone:
+		if !errors.Is(pErr, ErrClientClosed) {
+			t.Fatalf("stalled Ping err = %v, want ErrClientClosed", pErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled Ping did not unblock after cli.Close()")
+	}
+}
+
+func TestServerCloseWhileDrainingPreservesReplacementSocket(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	h1 := &fakeHandler{
+		pingFn: func(context.Context) (PingResult, error) {
+			close(entered)
+			<-release
+			return PingResult{OK: true, Version: "old"}, nil
+		},
+	}
+	sockPath := shortSocketPath(t, "replace.sock")
+
+	srv1, err := NewServer(ServerConfig{SocketPath: sockPath, Handler: h1})
+	if err != nil {
+		t.Fatalf("NewServer srv1: %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	if err := srv1.Listen(ctx1); err != nil {
+		t.Fatalf("srv1.Listen: %v", err)
+	}
+	serve1Done := make(chan error, 1)
+	go func() { serve1Done <- srv1.Serve(ctx1) }()
+
+	cli1, err := Dial(context.Background(), sockPath)
+	if err != nil {
+		t.Fatalf("Dial srv1: %v", err)
+	}
+	defer func() { _ = cli1.Close() }()
+
+	cli1Done := make(chan error, 1)
+	go func() {
+		_, pErr := cli1.Ping(context.Background())
+		cli1Done <- pErr
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for srv1 handler entry")
+	}
+
+	// Close srv1 while its handler is still draining; ln.Close() unlinks socket immediately.
+	srv1CloseDone := make(chan error, 1)
+	go func() { srv1CloseDone <- srv1.Close() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, statErr := os.Lstat(sockPath); errors.Is(statErr, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for srv1 listener unlink")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Bind replacement server srv2 at the exact same socket path while srv1 drains.
+	h2 := &fakeHandler{}
+	startTestServer(t, ServerConfig{SocketPath: sockPath, Handler: h2})
+
+	// Allow srv1's draining handler and Close() to finish.
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case cErr := <-srv1CloseDone:
+		if cErr != nil {
+			t.Fatalf("srv1.Close() err: %v", cErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for srv1.Close()")
+	}
+	if sErr := <-serve1Done; sErr != nil {
+		t.Fatalf("srv1.Serve err: %v", sErr)
+	}
+	pErr := <-cli1Done
+	_ = pErr
+
+	// Replacement server socket must remain intact and answer Ping.
+	cli2, err := Dial(context.Background(), sockPath)
+	if err != nil {
+		t.Fatalf("Dial replacement srv2 after srv1 drained: %v", err)
+	}
+	defer func() { _ = cli2.Close() }()
+	res, err := cli2.Ping(context.Background())
+	if err != nil || !res.OK {
+		t.Fatalf("Ping replacement srv2 = (%+v, %v), want OK", res, err)
 	}
 }

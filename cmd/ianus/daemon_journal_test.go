@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
+	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/ipc"
 	"github.com/xiaolai/ianus-go/pkg/journal"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 	"github.com/xiaolai/ianus-go/pkg/state"
+	ianussync "github.com/xiaolai/ianus-go/pkg/sync"
 )
 
 func shortDaemonSocket(t *testing.T) string {
@@ -359,6 +361,381 @@ func TestCmdJournalPruneDryRunAndCompact(t *testing.T) {
 		err := runCLI(bad, &stdout, &stderr)
 		if !errors.As(err, &ec) || ec.code != 2 {
 			t.Fatalf("bad args %v expected exitCodeError(2), got %v", bad, err)
+		}
+	}
+}
+
+func TestDaemonRunSocketAndCrossProcessCancel(t *testing.T) {
+	home := t.TempDir()
+	sock := shortDaemonSocket(t)
+	startedFile := filepath.Join(t.TempDir(), "run-prompt.started")
+	fakeACP := writeCancellableFakeACP(t, startedFile)
+
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = home
+	cfg.DBPath = filepath.Join(home, "runtime.db")
+	cfg.KillGrace = 200 * time.Millisecond
+	rt, err := runtime.Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runtime.Open: %v", err)
+	}
+	defer closeRuntime(context.Background(), rt)
+
+	dCtx, dCancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	dDone := make(chan error, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		dDone <- serveDaemon(dCtx, rt, sock, cfg.DBPath, home, state.IsolationIsolated, true, pw)
+	}()
+	if _, err := bufio.NewReader(pr).ReadString('\n'); err != nil {
+		dCancel()
+		t.Fatalf("read daemon ready line: %v", err)
+	}
+
+	cliCtx, cliCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cliCancel()
+	cli, err := ipc.Dial(cliCtx, sock)
+	if err != nil {
+		dCancel()
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	sub, err := cli.Subscribe(cliCtx, ipc.SubscribeRequest{
+		Kinds: []string{string(activity.KindTurnStarted)},
+	})
+	if err != nil {
+		dCancel()
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	type runOut struct {
+		err error
+		out string
+	}
+	runDone := make(chan runOut, 1)
+	go func() {
+		var rOut, rErr bytes.Buffer
+		rErrVal := runCLI([]string{
+			"run", "--socket", sock, "--home", home,
+			"--provider", "agy", "--account", "r-acct-1",
+			"--binary", fakeACP, "--json", "wait-for-cancel",
+		}, &rOut, &rErr)
+		runDone <- runOut{err: rErrVal, out: rOut.String()}
+	}()
+
+	var liveTurnID string
+	for liveTurnID == "" {
+		select {
+		case msg, ok := <-sub.Messages():
+			if !ok {
+				dCancel()
+				t.Fatalf("subscription closed before turn.started: %v", sub.Err())
+			}
+			if msg.Event != nil && msg.Event.TurnID != "" {
+				liveTurnID = msg.Event.TurnID
+			}
+		case <-cliCtx.Done():
+			dCancel()
+			t.Fatal("timed out waiting for turn.started event")
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, statErr := os.Stat(startedFile); statErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			dCancel()
+			t.Fatal("timed out waiting for fake ACP prompt start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	var cOut, cErr bytes.Buffer
+	if err := runCLI([]string{"cancel", "--socket", sock, "--turn", liveTurnID, "--json"}, &cOut, &cErr); err != nil {
+		dCancel()
+		t.Fatalf("cancel CLI failed: %v stderr=%q", err, cErr.String())
+	}
+	if !strings.Contains(cOut.String(), `"cancelled":true`) {
+		dCancel()
+		t.Fatalf("expected cancelled:true, got %q", cOut.String())
+	}
+
+	select {
+	case rr := <-runDone:
+		if rr.err == nil || !strings.Contains(rr.err.Error(), "cancelled") {
+			dCancel()
+			t.Fatalf("expected run --socket cancelled error, got err=%v out=%q", rr.err, rr.out)
+		}
+		if !strings.Contains(rr.out, `"state":"cancelled"`) {
+			dCancel()
+			t.Fatalf("expected cancelled state JSON, got %q", rr.out)
+		}
+	case <-cliCtx.Done():
+		dCancel()
+		t.Fatal("timed out waiting for run --socket to return")
+	}
+
+	_ = sub.Close()
+	_ = cli.Close()
+	dCancel()
+	if err := <-dDone; err != nil {
+		t.Fatalf("serveDaemon: %v", err)
+	}
+}
+
+func TestRunAutoDelegatesToDefaultDaemonSocket(t *testing.T) {
+	home, err := os.MkdirTemp("", "iaut-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+
+	fakeACP := writeFakeACP(t, true, "via-daemon", "end_turn")
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = home
+	cfg.DBPath = filepath.Join(home, "runtime.db")
+	rt, err := runtime.Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runtime.Open: %v", err)
+	}
+	defer closeRuntime(context.Background(), rt)
+
+	sock := defaultDaemonSocket(home)
+	if len(sock) > ipc.MaxSocketPathBytes {
+		t.Fatalf("default sock too long for test: %d", len(sock))
+	}
+
+	dCtx, dCancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	dDone := make(chan error, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		dDone <- serveDaemon(dCtx, rt, sock, cfg.DBPath, home, state.IsolationIsolated, true, pw)
+	}()
+	if _, err := bufio.NewReader(pr).ReadString('\n'); err != nil {
+		dCancel()
+		t.Fatalf("read ready line: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := runCLI([]string{
+		"run", "--home", home, "--provider", "agy", "--account", "auto-1",
+		"--binary", fakeACP, "hello",
+	}, &out, &errBuf); err != nil {
+		dCancel()
+		t.Fatalf("auto-delegated run failed: %v stderr=%q", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "state=completed") || !strings.Contains(out.String(), "via-daemon") {
+		dCancel()
+		t.Fatalf("unexpected auto-delegated run output: %q", out.String())
+	}
+	// Verify the daemon's in-process runtime actually owns the session/account.
+	accts, err := rt.ListAccounts(context.Background(), account.ProviderAgy)
+	if err != nil || len(accts) != 1 || accts[0].AccountID != "auto-1" {
+		dCancel()
+		t.Fatalf("expected daemon runtime to hold auto-1 account, got (%+v, %v)", accts, err)
+	}
+
+	dCancel()
+	if err := <-dDone; err != nil {
+		t.Fatalf("serveDaemon: %v", err)
+	}
+}
+
+func TestDaemonSubscribeReceivesExternalWriterActivities(t *testing.T) {
+	home := t.TempDir()
+	sock := shortDaemonSocket(t)
+	dbPath := filepath.Join(home, "runtime.db")
+
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = home
+	cfg.DBPath = dbPath
+	rt, err := runtime.Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runtime.Open: %v", err)
+	}
+	defer closeRuntime(context.Background(), rt)
+
+	dCtx, dCancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	dDone := make(chan error, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		dDone <- serveDaemon(dCtx, rt, sock, dbPath, home, state.IsolationIsolated, true, pw)
+	}()
+	if _, err := bufio.NewReader(pr).ReadString('\n'); err != nil {
+		dCancel()
+		t.Fatalf("read ready line: %v", err)
+	}
+
+	cliCtx, cliCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cliCancel()
+	cli, err := ipc.Dial(cliCtx, sock)
+	if err != nil {
+		dCancel()
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	sub, err := cli.Subscribe(cliCtx, ipc.SubscribeRequest{AfterSeq: 0})
+	if err != nil {
+		dCancel()
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	// External standalone writer commits directly to runtime.db.
+	extStore, err := journal.Open(dbPath, journal.Options{})
+	if err != nil {
+		dCancel()
+		t.Fatalf("external journal.Open: %v", err)
+	}
+	defer func() { _ = extStore.Close() }()
+
+	for i := 1; i <= 3; i++ {
+		if _, err := extStore.CommitActivity(cliCtx, journal.ActivityRecord{
+			Level:   journal.LevelL0,
+			Kind:    "external.note",
+			Payload: json.RawMessage(`{"ext":true}`),
+		}, nil); err != nil {
+			dCancel()
+			t.Fatalf("external CommitActivity %d: %v", i, err)
+		}
+	}
+
+	var gotSeqs []int64
+	for len(gotSeqs) < 3 {
+		select {
+		case msg, ok := <-sub.Messages():
+			if !ok {
+				dCancel()
+				t.Fatalf("subscription closed early: %v", sub.Err())
+			}
+			if msg.Event != nil {
+				if msg.Event.Kind != "external.note" {
+					dCancel()
+					t.Fatalf("unexpected event kind %q", msg.Event.Kind)
+				}
+				gotSeqs = append(gotSeqs, msg.Event.Seq)
+			}
+		case <-cliCtx.Done():
+			dCancel()
+			t.Fatalf("timed out waiting for external activities, got %v", gotSeqs)
+		}
+	}
+	for i := 1; i < len(gotSeqs); i++ {
+		if gotSeqs[i] <= gotSeqs[i-1] {
+			dCancel()
+			t.Fatalf("non-monotonic/duplicate seqs: %v", gotSeqs)
+		}
+	}
+
+	_ = sub.Close()
+	_ = cli.Close()
+	dCancel()
+	if err := <-dDone; err != nil {
+		t.Fatalf("serveDaemon: %v", err)
+	}
+}
+
+func TestPreflightFailuresCreateZeroRuntimeDBAndSymlinkHint(t *testing.T) {
+	// 1. sync preflight failure (missing native-dir & symlink native-dir) creates zero runtime.db.
+	base := t.TempDir()
+	syncHome := filepath.Join(base, "sync-home")
+	syncDB := filepath.Join(base, "sync.db")
+	var stdout, stderr bytes.Buffer
+	err := runCLI([]string{
+		"sync", "--provider", "codex", "--account", "acct-1",
+		"--native-dir", filepath.Join(base, "does-not-exist"),
+		"--home", syncHome, "--db", syncDB,
+	}, &stdout, &stderr)
+	if !errors.Is(err, ianussync.ErrSourceNotFound) {
+		t.Fatalf("sync missing native-dir err = %v, want ErrSourceNotFound", err)
+	}
+	if _, statErr := os.Stat(syncDB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("sync preflight failure created DB %s: %v", syncDB, statErr)
+	}
+
+	// 2. daemon preflight failures (length, symlink, 0755 dir) create zero runtime.db.
+	dHome := filepath.Join(base, "daemon-home")
+	dDB := filepath.Join(base, "daemon.db")
+
+	longSock := filepath.Join(base, strings.Repeat("a", 110), "d.sock")
+	if err := runCLI([]string{"daemon", "--home", dHome, "--db", dDB, "--socket", longSock}, &stdout, &stderr); err == nil {
+		t.Fatal("expected daemon socket length error")
+	}
+	if _, statErr := os.Stat(dDB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("daemon length failure created DB: %v", statErr)
+	}
+
+	symDir, err := os.MkdirTemp("", "isym-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(symDir) })
+	symSock := filepath.Join(symDir, "sym.sock")
+	if err := os.Symlink(filepath.Join(symDir, "target.sock"), symSock); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	err = runCLI([]string{"daemon", "--home", dHome, "--db", dDB, "--socket", symSock}, &stdout, &stderr)
+	if !errors.Is(err, ipc.ErrSymlinkSocket) {
+		t.Fatalf("daemon symlink err = %v, want ErrSymlinkSocket", err)
+	}
+	if _, statErr := os.Stat(dDB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("daemon symlink failure created DB: %v", statErr)
+	}
+
+	looseDir, err := os.MkdirTemp("", "ilse-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(looseDir) })
+	if err := os.Chmod(looseDir, 0o755); err != nil { //nolint:gosec // test loose directory perm
+		t.Fatalf("Chmod: %v", err)
+	}
+	err = runCLI([]string{"daemon", "--home", dHome, "--db", dDB, "--socket", filepath.Join(looseDir, "d.sock")}, &stdout, &stderr)
+	if !errors.Is(err, ipc.ErrInvalidSocketPath) {
+		t.Fatalf("daemon 0755 dir err = %v, want ErrInvalidSocketPath", err)
+	}
+	if _, statErr := os.Stat(dDB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("daemon dir perm failure created DB: %v", statErr)
+	}
+	if info, sErr := os.Stat(looseDir); sErr != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("daemon preflight mutated looseDir perm: info=%v err=%v", info, sErr)
+	}
+
+	// 3. Symlink socket dial failure must NOT emit self-defeating start-daemon hint.
+	for _, cmdArgs := range [][]string{
+		{"cancel", "--socket", symSock, "--turn", "t-1"},
+		{"run", "--socket", symSock, "hello"},
+	} {
+		err = runCLI(cmdArgs, &stdout, &stderr)
+		if !errors.Is(err, ipc.ErrSymlinkSocket) {
+			t.Fatalf("%v err = %v, want ErrSymlinkSocket", cmdArgs, err)
+		}
+		if strings.Contains(err.Error(), "start 'ianus daemon --socket") {
+			t.Fatalf("%v emitted self-defeating daemon hint: %v", cmdArgs, err)
+		}
+		if !strings.Contains(err.Error(), "non-symlink path") {
+			t.Fatalf("%v missing non-symlink path guidance: %v", cmdArgs, err)
+		}
+	}
+
+	// 4. Root --help describes all subcommands.
+	stdout.Reset()
+	stderr.Reset()
+	if err := runCLI([]string{"--help"}, &stdout, &stderr); err != nil {
+		t.Fatalf("--help failed: %v", err)
+	}
+	helpText := stdout.String()
+	for _, cmd := range []string{"run", "ps", "tail", "cancel", "replay", "doctor", "account", "probe", "sync", "daemon", "journal", "version"} {
+		if !strings.Contains(helpText, "  "+cmd+" ") {
+			t.Fatalf("root --help missing description line for %q:\n%s", cmd, helpText)
 		}
 	}
 }

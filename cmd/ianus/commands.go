@@ -211,7 +211,7 @@ func cmdCancel(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	cli, err := ipc.Dial(ctx, sockPath)
 	if err != nil {
-		return fmt.Errorf("cancel turn %q: cannot connect to daemon socket %s: %w (start 'ianus daemon --socket %s' first)", tid, sockPath, err, sockPath)
+		return formatDaemonDialError(fmt.Sprintf("cancel turn %q", tid), sockPath, err)
 	}
 	defer func() { _ = cli.Close() }()
 
@@ -329,11 +329,25 @@ func printDriftTable(w io.Writer, rep runtime.DriftReport) {
 	_ = tw.Flush()
 }
 
+func formatDaemonDialError(action, sockPath string, err error) error {
+	if errors.Is(err, ipc.ErrSymlinkSocket) {
+		return fmt.Errorf("%s: symlink socket path %s refused: %w (use a non-symlink path such as under $HOME/.codices/run/ or /private/tmp/...)", action, sockPath, err)
+	}
+	return fmt.Errorf("%s: cannot connect to daemon socket %s: %w (start 'ianus daemon --socket %s' first)", action, sockPath, err, sockPath)
+}
+
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor|account|probe|sync|daemon|journal|version> [flags]")
+	_, _ = fmt.Fprintln(w, "  run      execute a prompt turn (delegates to running daemon or standalone)")
+	_, _ = fmt.Fprintln(w, "  ps       inspect accounts, active servers, leases, and pending approvals")
+	_, _ = fmt.Fprintln(w, "  tail     stream or follow activity envelopes from the runtime journal")
+	_, _ = fmt.Fprintln(w, "  cancel   cancel active turn cross-process via daemon IPC (--turn, --socket, --home, --json)")
+	_, _ = fmt.Fprintln(w, "  replay   replay committed activity envelopes from SQLite journal")
+	_, _ = fmt.Fprintln(w, "  doctor   inspect runtime health or read-only wire drift (--check-wire, --json)")
+	_, _ = fmt.Fprintln(w, "  account  manage isolated/native accounts (list, register, logout, quarantine)")
+	_, _ = fmt.Fprintln(w, "  probe    probe account auth and quota status (--cached, --no-persist, --json)")
+	_, _ = fmt.Fprintln(w, "  sync     one-way non-secret copy native -> home (--preview, --provider, --account, --native-dir, --force)")
 	_, _ = fmt.Fprintln(w, "  daemon   serve owner-only local IPC control socket (--socket, --db, --home, --mode, --json)")
 	_, _ = fmt.Fprintln(w, "  journal  maintenance commands: journal prune (--before-seq, --older-than, --keep-min-rows, --dry-run, --compact)")
-	_, _ = fmt.Fprintln(w, "  cancel   cancel active turn cross-process via daemon IPC (--turn, --socket, --home, --json)")
-	_, _ = fmt.Fprintln(w, "  sync     one-way non-secret copy native -> home (--preview, --provider, --account, --native-dir, --force)")
-	_, _ = fmt.Fprintln(w, "  doctor   inspect runtime health or read-only wire drift (--check-wire, --json)")
+	_, _ = fmt.Fprintln(w, "  version  print ianus-go runtime version")
 }

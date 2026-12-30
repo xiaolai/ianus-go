@@ -29,6 +29,7 @@ const (
 	MethodPing            = "runtime.ping"
 	MethodPS              = "runtime.ps"
 	MethodProbe           = "runtime.probe"
+	MethodTurnRun         = "turn.run"
 	MethodTurnCancel      = "turn.cancel"
 	MethodEventsSubscribe = "events.subscribe"
 )
@@ -58,6 +59,12 @@ type Handler interface {
 	ProbeAccount(ctx context.Context, req ProbeRequest) (ProbeResult, error)
 	CancelTurn(ctx context.Context, req CancelTurnRequest) (CancelTurnResult, error)
 	Subscribe(ctx context.Context, req SubscribeRequest) (<-chan Event, error)
+}
+
+// TurnRunner is an optional extension interface that Handler implementations may
+// satisfy to serve turn.run over IPC.
+type TurnRunner interface {
+	RunTurn(ctx context.Context, req RunTurnRequest) (RunTurnResult, error)
 }
 
 // ServerConfig configures an owner-only AF_UNIX NDJSON Server.
@@ -216,6 +223,44 @@ type CancelTurnRequest struct {
 type CancelTurnResult struct {
 	TurnID    string `json:"turn_id"`
 	Cancelled bool   `json:"cancelled"`
+}
+
+// RunTurnRequest specifies parameters for turn.run.
+type RunTurnRequest struct {
+	TurnID     string `json:"turn_id,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	AccountID  string `json:"account_id,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	CWD        string `json:"cwd,omitempty"`
+	Model      string `json:"model,omitempty"`
+	BinaryPath string `json:"binary_path,omitempty"`
+	Principal  string `json:"principal,omitempty"`
+	RequestID  string `json:"request_id,omitempty"`
+	Prompt     string `json:"prompt"`
+}
+
+// RunTurnOutcome mirrors dialect.TurnResult without importing pkg/dialect.
+type RunTurnOutcome struct {
+	Status            string          `json:"status"`
+	Summary           string          `json:"summary,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	StopReason        string          `json:"stop_reason,omitempty"`
+	Usage             json.RawMessage `json:"usage,omitempty"`
+	PermissionDenials json.RawMessage `json:"permission_denials,omitempty"`
+}
+
+// RunTurnResult reports the terminal outcome of turn.run.
+type RunTurnResult struct {
+	TurnID          string         `json:"turn_id"`
+	SessionID       string         `json:"session_id"`
+	State           string         `json:"state"`
+	CommittedOutput bool           `json:"committed_output"`
+	Deduplicated    bool           `json:"deduplicated"`
+	Summary         string         `json:"summary,omitempty"`
+	StopReason      string         `json:"stop_reason,omitempty"`
+	Error           string         `json:"error,omitempty"`
+	Result          RunTurnOutcome `json:"result"`
 }
 
 // SubscribeRequest configures events.subscribe filtering and replay cursor.

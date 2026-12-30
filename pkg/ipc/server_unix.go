@@ -21,13 +21,12 @@ type Server struct {
 	handler    Handler
 	verifyPeer func(*net.UnixConn) error
 
-	mu         sync.Mutex
-	listener   *net.UnixListener
-	ownsSocket bool
-	closed     bool
-	closeDone  chan struct{}
-	conns      map[*net.UnixConn]struct{}
-	wg         sync.WaitGroup
+	mu        sync.Mutex
+	listener  *net.UnixListener
+	closed    bool
+	closeDone chan struct{}
+	conns     map[*net.UnixConn]struct{}
+	wg        sync.WaitGroup
 }
 
 // NewServer constructs an owner-only AF_UNIX IPC Server without binding yet.
@@ -83,14 +82,12 @@ func (s *Server) listenLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ipc: listen unix %s: %w", s.absPath, err)
 	}
+	ln.SetUnlinkOnClose(true)
 	if err := os.Chmod(s.absPath, 0o600); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(s.absPath)
 		return fmt.Errorf("ipc: chmod socket %s: %w", s.absPath, err)
 	}
-	ln.SetUnlinkOnClose(false)
 	s.listener = ln
-	s.ownsSocket = true
 	return nil
 }
 
@@ -170,8 +167,6 @@ func (s *Server) Close() error {
 	s.closed = true
 	ln := s.listener
 	s.listener = nil
-	owns := s.ownsSocket
-	s.ownsSocket = false
 	conns := make([]*net.UnixConn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
@@ -189,11 +184,6 @@ func (s *Server) Close() error {
 		_ = c.Close()
 	}
 	s.wg.Wait()
-	if owns {
-		if err := os.Remove(s.absPath); err != nil && !os.IsNotExist(err) && closeErr == nil {
-			closeErr = err
-		}
-	}
 	return closeErr
 }
 
@@ -257,6 +247,8 @@ func (s *Server) dispatchUnary(ctx context.Context, req Request) Response {
 		}
 		res, err := s.handler.ProbeAccount(ctx, pReq)
 		return marshalResult(req.ID, res, err)
+	case MethodTurnRun:
+		return s.dispatchTurnRun(ctx, req)
 	case MethodTurnCancel:
 		var cReq CancelTurnRequest
 		if err := unmarshalOptionalParams(req.Params, &cReq); err != nil {

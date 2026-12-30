@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
+	"github.com/xiaolai/ianus-go/pkg/ipc"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
@@ -107,6 +108,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	socketFlag := fs.String("socket", "", "daemon IPC socket path (default <home>/run/ianus.sock if running)")
 	acctID := fs.String("account", "", "account ID (defaults to default-<provider>)")
 	provider := fs.String("provider", "codex", "provider: codex|agy|grok|claude")
 	mode := fs.String("mode", "isolated", "isolation mode: isolated|native")
@@ -125,14 +127,9 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if !p.Valid() {
 		return fmt.Errorf("unsupported provider %q", *provider)
 	}
-	var isoMode state.IsolationMode
-	switch *mode {
-	case "isolated":
-		isoMode = state.IsolationIsolated
-	case "native":
-		isoMode = state.IsolationNative
-	default:
-		return fmt.Errorf("invalid mode %q (expected isolated|native)", *mode)
+	isoMode, err := parseIsolationMode(*mode)
+	if err != nil {
+		return err
 	}
 	if *acctID == "" {
 		*acctID = "default-" + string(p)
@@ -145,8 +142,48 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		}
 		workDir = wd
 	}
+	resolvedHome, err := resolveRuntimeHome(*home)
+	if err != nil {
+		return err
+	}
+	ipcReq := ipc.RunTurnRequest{
+		AccountID:  *acctID,
+		Provider:   string(p),
+		Mode:       isoMode.String(),
+		CWD:        workDir,
+		Model:      *model,
+		BinaryPath: *binary,
+		Prompt:     prompt,
+	}
+	if strings.TrimSpace(*socketFlag) != "" {
+		sockPath, sErr := resolveDaemonSocket(*socketFlag, resolvedHome)
+		if sErr != nil {
+			return sErr
+		}
+		cli, dErr := ipc.Dial(ctx, sockPath)
+		if dErr != nil {
+			return formatDaemonDialError("run turn", sockPath, dErr)
+		}
+		defer func() { _ = cli.Close() }()
+		return runTurnViaDaemon(ctx, cli, ipcReq, *asJSON, stdout)
+	}
+	defSock := defaultDaemonSocket(resolvedHome)
+	if len(defSock) <= ipc.MaxSocketPathBytes {
+		if _, statErr := os.Lstat(defSock); statErr == nil {
+			if cli, dErr := ipc.Dial(ctx, defSock, ipc.WithDialTimeout(500*time.Millisecond)); dErr == nil {
+				pingCtx, pingCancel := context.WithTimeout(ctx, time.Second)
+				_, pErr := cli.Ping(pingCtx)
+				pingCancel()
+				if pErr == nil {
+					defer func() { _ = cli.Close() }()
+					return runTurnViaDaemon(ctx, cli, ipcReq, *asJSON, stdout)
+				}
+				_ = cli.Close()
+			}
+		}
+	}
 
-	rt, err := openRuntime(ctx, *home, false)
+	rt, err := openRuntime(ctx, resolvedHome, false)
 	if err != nil {
 		return err
 	}
@@ -219,6 +256,30 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 			return fmt.Errorf("turn %s ended in state %s: %s", res.TurnID, res.State.String(), res.Result.Error)
 		}
 		return fmt.Errorf("turn %s ended in state %s", res.TurnID, res.State.String())
+	}
+	return nil
+}
+
+func runTurnViaDaemon(ctx context.Context, cli *ipc.Client, req ipc.RunTurnRequest, asJSON bool, stdout io.Writer) error {
+	res, err := cli.RunTurn(ctx, req)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		if jErr := writeJSON(stdout, res); jErr != nil {
+			return jErr
+		}
+	} else {
+		_, _ = fmt.Fprintf(stdout, "turn=%s session=%s state=%s stop=%s\n", res.TurnID, res.SessionID, res.State, res.StopReason)
+		if res.Summary != "" {
+			_, _ = fmt.Fprintln(stdout, res.Summary)
+		}
+	}
+	if res.State != state.TurnCompleted.String() {
+		if res.Error != "" {
+			return fmt.Errorf("turn %s ended in state %s: %s", res.TurnID, res.State, res.Error)
+		}
+		return fmt.Errorf("turn %s ended in state %s", res.TurnID, res.State)
 	}
 	return nil
 }

@@ -9,6 +9,11 @@ type Server struct {
 	addr string
 }
 
+// CheckServerSocket returns ErrUnsupportedPlatform on non-Unix platforms.
+func CheckServerSocket(context.Context, string) error {
+	return ErrUnsupportedPlatform
+}
+
 // NewServer fails closed with ErrUnsupportedPlatform on non-Unix platforms.
 func NewServer(cfg ServerConfig) (*Server, error) {
 	return nil, ErrUnsupportedPlatform
@@ -58,6 +63,11 @@ func (c *Client) Probe(context.Context, ProbeRequest) (ProbeResult, error) {
 // CancelTurn returns ErrUnsupportedPlatform on non-Unix platforms.
 func (c *Client) CancelTurn(context.Context, string) (CancelTurnResult, error) {
 	return CancelTurnResult{}, ErrUnsupportedPlatform
+}
+
+// RunTurn returns ErrUnsupportedPlatform on non-Unix platforms.
+func (c *Client) RunTurn(context.Context, RunTurnRequest) (RunTurnResult, error) {
+	return RunTurnResult{}, ErrUnsupportedPlatform
 }
 
 // Subscribe returns ErrUnsupportedPlatform on non-Unix platforms.

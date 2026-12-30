@@ -18,7 +18,7 @@ func cmdJournal(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		printJournalUsage(stderr)
 		return &exitCodeError{code: 2, err: fmt.Errorf("journal requires a subcommand (prune)")}
 	}
-	sub, rest := args[0], args[1:]
+	sub, rest := args[0], args[1:] //nolint:gosec // G602: len(args) > 0 checked above.
 	switch sub {
 	case "prune":
 		return cmdJournalPrune(ctx, rest, stdout, stderr)
