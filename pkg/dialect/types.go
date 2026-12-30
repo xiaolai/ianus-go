@@ -37,7 +37,7 @@ const (
 // Default client identification sent during protocol handshakes.
 const (
 	DefaultClientName    = "ianus-go"
-	DefaultClientVersion = "0.0.1-dev"
+	DefaultClientVersion = "0.1.0"
 )
 
 // Frame direction labels stored on L2 raw.frame payload metadata.

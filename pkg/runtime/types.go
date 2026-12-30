@@ -18,8 +18,8 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
 
-// Version identifies the current ianus-go runtime development version.
-const Version = "0.0.1-dev"
+// Version identifies the current ianus-go runtime release version.
+const Version = "0.1.0"
 
 const (
 	defaultBusBufferSize = 256

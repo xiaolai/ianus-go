@@ -244,5 +244,5 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor|version> [flags]")
 }

@@ -113,6 +113,19 @@ func TestRunCLIHelpExitsZero(t *testing.T) {
 	}
 }
 
+func TestRunCLIVersion(t *testing.T) {
+	for _, args := range [][]string{{"version"}, {"--version"}, {"-v"}} {
+		var stdout, stderr bytes.Buffer
+		if err := runCLI(args, &stdout, &stderr); err != nil {
+			t.Fatalf("runCLI(%v) returned err=%v stderr=%q", args, err, stderr.String())
+		}
+		want := "ianus " + runtime.Version + "\n"
+		if stdout.String() != want {
+			t.Fatalf("runCLI(%v) stdout=%q want=%q", args, stdout.String(), want)
+		}
+	}
+}
+
 func TestRunCLIReadOnlyInspectionAndNonMutation(t *testing.T) {
 	home := t.TempDir()
 	emptyHome := t.TempDir()
