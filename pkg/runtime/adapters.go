@@ -352,7 +352,8 @@ type busEventSink struct {
 func isRuntimeOwnedActivityKind(kind activity.Kind) bool {
 	switch kind {
 	case activity.KindTurnStarted, activity.KindTurnCompleted, activity.KindTurnFailed,
-		activity.KindTurnCancelled, activity.KindTurnLost, activity.KindApprovalReq:
+		activity.KindTurnCancelled, activity.KindTurnLost, activity.KindApprovalReq,
+		activity.KindQuotaObserved, activity.KindAccountStatus:
 		return true
 	case activity.KindServerState, activity.KindSessionState, activity.KindMessageDelta,
 		activity.KindThoughtDelta, activity.KindToolStarted, activity.KindToolUpdated,
