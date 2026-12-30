@@ -20,7 +20,7 @@ const (
 )
 
 func verifyDirNoFollow(dir string) error {
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 			return fmt.Errorf("%w: %q", ErrSymlinkRefused, dir)
@@ -45,7 +45,7 @@ func ensureDirNoFollow(dir string, tighten bool) error {
 		return fmt.Errorf("%w: %q is not a directory", ErrInvalidInput, dir)
 	}
 
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 			return fmt.Errorf("%w: %q", ErrSymlinkRefused, dir)
@@ -72,7 +72,7 @@ func ensureDirNoFollow(dir string, tighten bool) error {
 // non-regular files (FIFO, socket, device, dir), and reads up to maxBytes.
 // Returns (data, size, tooLarge, nonRegular, err).
 func readRegularNoFollow(path string, maxBytes int64) ([]byte, int64, bool, bool, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, 0, false, false, fmt.Errorf("%w: %q", ErrSymlinkRefused, path)
@@ -105,7 +105,7 @@ func readRegularNoFollow(path string, maxBytes int64) ([]byte, int64, bool, bool
 // hashRegularNoFollow hashes an existing regular destination file without
 // loading it fully into memory or following symlinks.
 func hashRegularNoFollow(path string) (digest string, exists bool, nonRegular bool, err error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			return "", false, false, nil
@@ -147,7 +147,7 @@ func atomicWriteNoFollow(destPath string, data []byte, expectedDigest string, de
 		return fmt.Errorf("sync: rand staging suffix: %w", err)
 	}
 	tmpPath := filepath.Join(dir, ".ianus-stage-"+hex.EncodeToString(rnd[:])+".tmp")
-	fd, err := syscall.Open(tmpPath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW, privateFilePerm)
+	fd, err := syscall.Open(tmpPath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, privateFilePerm)
 	if err != nil {
 		return fmt.Errorf("sync: create stage file %q: %w", tmpPath, err)
 	}
@@ -207,17 +207,9 @@ func publishStagedNoFollow(tmpPath, destPath string, destExists bool, plannedDes
 		return nil
 	}
 	if !force && destExists {
-		curDigest, curExists, curNonRegular, err := hashRegularNoFollow(destPath)
-		if err != nil {
-			return err
-		}
-		if curNonRegular {
-			return fmt.Errorf("%w: destination %q is not a regular file", ErrInvalidInput, destPath)
-		}
-		if !curExists || curDigest != plannedDestDigest {
-			return fmt.Errorf("%w: destination %q modified concurrently during sync", ErrConflict, destPath)
-		}
-	} else if err := rejectDestSymlink(destPath); err != nil {
+		return publishReplaceWithBackup(tmpPath, destPath, plannedDestDigest, rejectDestSymlink)
+	}
+	if err := rejectDestSymlink(destPath); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
@@ -244,7 +236,7 @@ func rejectDestSymlink(path string) error {
 }
 
 func syncDirBestEffort(dir string) {
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return
 	}

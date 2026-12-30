@@ -42,7 +42,7 @@ func ensureDirNoFollowTracked(dir string) (bool, error) {
 		return false, fmt.Errorf("%w: %q is not a directory", ErrInvalidInput, dir)
 	}
 
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 			return false, fmt.Errorf("%w: %q", ErrSymlinkRefused, dir)
@@ -60,7 +60,7 @@ func ensureDirNoFollowTracked(dir string) (bool, error) {
 // verifyDirNoFollow opens an existing directory with O_NOFOLLOW|O_DIRECTORY
 // without mutating its mode (used for pre-existing parent dirs like HomeRoot).
 func verifyDirNoFollow(dir string) error {
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 			return fmt.Errorf("%w: %q", ErrSymlinkRefused, dir)

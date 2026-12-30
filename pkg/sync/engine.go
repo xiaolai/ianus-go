@@ -2,6 +2,8 @@ package sync
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -309,4 +311,79 @@ func decideAction(
 		return ActionConflict, ReasonDestModified, false
 	}
 	return ActionConflict, ReasonDestUnverified, false
+}
+
+// publishReplaceWithBackup protects non-forced overwrites by hardlinking the
+// existing destination to a temporary backup before rename, verifying its
+// SHA-256 against plannedDestDigest and confirming the inode matches destPath
+// via os.SameFile.
+func publishReplaceWithBackup(tmpPath, destPath, plannedDestDigest string, rejectLink func(string) error) error {
+	if err := rejectLink(destPath); err != nil {
+		return err
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Errorf("sync: rand backup suffix: %w", err)
+	}
+	backupPath := filepath.Join(filepath.Dir(destPath), ".ianus-backup-"+hex.EncodeToString(rnd[:])+".tmp")
+	if err := os.Link(destPath, backupPath); err != nil { //nolint:gosec // G703: backup link inside verified destination directory
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: destination %q modified concurrently during sync", ErrConflict, destPath)
+		}
+		return fmt.Errorf("sync: backup link %q -> %q: %w", destPath, backupPath, err)
+	}
+	keepBackup := false
+	defer func() {
+		if !keepBackup {
+			_ = os.Remove(backupPath) //nolint:gosec // G703: removing unique backup link inside verified destination directory
+		}
+	}()
+
+	curDigest, curExists, curNonRegular, err := hashRegularNoFollow(backupPath)
+	if err != nil {
+		return err
+	}
+	if curNonRegular {
+		return fmt.Errorf("%w: destination %q is not a regular file", ErrInvalidInput, destPath)
+	}
+	if !curExists || curDigest != plannedDestDigest {
+		return fmt.Errorf("%w: destination %q modified concurrently during sync", ErrConflict, destPath)
+	}
+	destFI, err := os.Lstat(destPath) //nolint:gosec // G703: verifying destination inode before rename
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: destination %q modified concurrently during sync", ErrConflict, destPath)
+		}
+		return fmt.Errorf("sync: lstat dest %q: %w", destPath, err)
+	}
+	backupFI, err := os.Lstat(backupPath) //nolint:gosec // G703: verifying backup inode before rename
+	if err != nil {
+		return fmt.Errorf("sync: lstat backup %q: %w", backupPath, err)
+	}
+	if !os.SameFile(destFI, backupFI) {
+		return fmt.Errorf("%w: destination %q replaced concurrently during sync", ErrConflict, destPath)
+	}
+	// POSIX rename(2) / Windows MoveFileEx cannot atomically compare the target
+	// inode at rename time; backupPath preserves the verified inode for recovery
+	// if rename fails mid-flight.
+	if err := os.Rename(tmpPath, destPath); err != nil { //nolint:gosec // G703: staged file inside verified destination directory
+		if rErr := restoreBackupIfDisplaced(backupPath, destPath); rErr != nil {
+			keepBackup = true
+			return fmt.Errorf("sync: rename %q -> %q: %w (backup retained at %q: %v)", tmpPath, destPath, err, backupPath, rErr)
+		}
+		return fmt.Errorf("sync: rename %q -> %q: %w", tmpPath, destPath, err)
+	}
+	return nil
+}
+
+func restoreBackupIfDisplaced(backupPath, destPath string) error {
+	if _, err := os.Lstat(destPath); err == nil { //nolint:gosec // G703: checking whether destination still exists after rename failure
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Link(backupPath, destPath); err == nil || errors.Is(err, os.ErrExist) { //nolint:gosec // G703: restoring displaced destination from backup link
+		return nil
+	}
+	return os.Rename(backupPath, destPath) //nolint:gosec // G703: fallback restore of displaced destination
 }

@@ -237,4 +237,135 @@ func TestGravitasAgyPlugin_LoopbackGuardAndMultiAccountNormalization(t *testing.
 	if err != nil || miss.Availability != quota.AvailabilityUnconfigured {
 		t.Fatalf("unknown acct Probe = (%+v, %v), want unconfigured", miss, err)
 	}
+
+	// Single-account Probe succeeds when account ID matches.
+	hit, err := gp.Probe(context.Background(), quota.ProbeRequest{
+		Account: account.Account{AccountID: "acct-1", Provider: account.ProviderAgy},
+	})
+	if err != nil || hit.Availability != quota.AvailabilityObserved {
+		t.Fatalf("matched acct Probe = (%+v, %v)", hit, err)
+	}
+}
+
+func TestPluginsEdgeCasesAndUnconfigured(t *testing.T) {
+	ctx := context.Background()
+	ds := &DeepSeekPlugin{}
+	if ds.Name() != "deepseek" {
+		t.Fatalf("ds.Name() = %q", ds.Name())
+	}
+	obs, err := ds.Probe(ctx, quota.ProbeRequest{
+		Account: account.Account{AccountID: "ds0", Provider: account.ProviderClaude},
+	})
+	if err != nil || obs.Availability != quota.AvailabilityUnconfigured {
+		t.Fatalf("unconfigured deepseek = (%+v, %v)", obs, err)
+	}
+
+	// DeepSeek 401, 500, in-band error, bad JSON, numeric balance.
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 0:
+			http.Error(w, "denied", http.StatusUnauthorized)
+		case 1:
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case 2:
+			_, _ = w.Write([]byte(`{"error":{"type":"rate_limit"}}`))
+		case 3:
+			_, _ = w.Write([]byte(`{bad-json`))
+		case 4:
+			_, _ = w.Write([]byte(`{"is_available":true,"balance_infos":[{"currency":""},{"currency":"USD","total_balance":12.5,"granted_balance":"","topped_up_balance":"not-num"}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	ds = &DeepSeekPlugin{
+		BaseURL:    srv.URL,
+		APIKey:     "sk-test-xyz",
+		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+		Redactor:   func(s string) string { return strings.ReplaceAll(s, "boom", "[MASK]") },
+	}
+	if obs, err = ds.Probe(ctx, quota.ProbeRequest{}); err == nil || obs.AccountStatus == nil || obs.AccountStatus.AuthState != state.AuthExpired {
+		t.Fatalf("ds 401 = (%+v, %v)", obs, err)
+	}
+	mode.Store(1)
+	if obs, err = ds.Probe(ctx, quota.ProbeRequest{}); err == nil || obs.Availability != quota.AvailabilityError {
+		t.Fatalf("ds 500 = (%+v, %v)", obs, err)
+	}
+	mode.Store(2)
+	if _, err = ds.Probe(ctx, quota.ProbeRequest{}); !errors.Is(err, ErrInBandError) {
+		t.Fatalf("ds in-band = %v", err)
+	}
+	mode.Store(3)
+	if _, err = ds.Probe(ctx, quota.ProbeRequest{}); err == nil {
+		t.Fatal("expected decode error")
+	}
+	mode.Store(4)
+	if obs, err = ds.Probe(ctx, quota.ProbeRequest{}); err != nil || obs.Balance == nil || len(obs.Balance.Balances) != 1 || *obs.Balance.Balances[0].Total != 12.5 {
+		t.Fatalf("ds numeric balance = (%+v, %v)", obs, err)
+	}
+
+	// ClaudeOAuthPlugin edge cases.
+	cl := &ClaudeOAuthPlugin{}
+	if cl.Name() != "claude_oauth" {
+		t.Fatalf("cl.Name() = %q", cl.Name())
+	}
+	if obs, err = cl.Probe(ctx, quota.ProbeRequest{}); err != nil || obs.Availability != quota.AvailabilityUnconfigured {
+		t.Fatalf("nil AccessToken = (%+v, %v)", obs, err)
+	}
+	cl.AccessToken = func(context.Context) (string, error) { return "  ", nil }
+	if obs, err = cl.Probe(ctx, quota.ProbeRequest{}); err != nil || obs.Availability != quota.AvailabilityUnconfigured {
+		t.Fatalf("empty AccessToken = (%+v, %v)", obs, err)
+	}
+	cl.AccessToken = func(context.Context) (string, error) { return "", errors.New("token lookup failed") }
+	if _, err = cl.Probe(ctx, quota.ProbeRequest{}); err == nil {
+		t.Fatal("expected AccessToken error")
+	}
+
+	var clMode atomic.Int32
+	clSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/oauth/usage" {
+			switch clMode.Load() {
+			case 0:
+				http.Error(w, "err", http.StatusBadGateway)
+			case 1:
+				_, _ = w.Write([]byte(`{"error":"bad_usage"}`))
+			default:
+				_, _ = w.Write([]byte(`{"five_hour":{"utilization":20}}`))
+			}
+			return
+		}
+		http.Error(w, "expired", http.StatusUnauthorized)
+	}))
+	defer clSrv.Close()
+	cl.BaseURL = clSrv.URL
+	cl.AccessToken = func(context.Context) (string, error) { return "tok", nil }
+	if _, err = cl.Probe(ctx, quota.ProbeRequest{}); err == nil {
+		t.Fatal("expected HTTP 502 error")
+	}
+	clMode.Store(1)
+	if _, err = cl.Probe(ctx, quota.ProbeRequest{}); !errors.Is(err, ErrInBandError) {
+		t.Fatalf("expected ErrInBandError, got %v", err)
+	}
+	clMode.Store(2)
+	if obs, err = cl.Probe(ctx, quota.ProbeRequest{}); err == nil || obs.AccountStatus == nil || obs.AccountStatus.AuthState != state.AuthExpired {
+		t.Fatalf("expected profile 401 AuthExpired, got (%+v, %v)", obs, err)
+	}
+
+	// Gravitas name + missing token file + ReadLimitedBody default limit + CheckInBandError variants.
+	gp := &GravitasAgyPlugin{BaseURL: "http://127.0.0.1:1", TokenFile: filepath.Join(t.TempDir(), "missing.tok")}
+	if gp.Name() != "gravitas_agy" {
+		t.Fatalf("gp.Name() = %q", gp.Name())
+	}
+	if _, err := gp.ProbeAllAccounts(ctx); err == nil {
+		t.Fatal("expected error for missing token file")
+	}
+	if data, err := ReadLimitedBody(strings.NewReader("ok"), 0); err != nil || string(data) != "ok" {
+		t.Fatalf("ReadLimitedBody(0) = (%q, %v)", data, err)
+	}
+	if err := CheckInBandError([]byte(`{"error":null}`)); err != nil {
+		t.Fatalf("null error flagged: %v", err)
+	}
+	if err := CheckInBandError([]byte(`{"error":123}`)); !errors.Is(err, ErrInBandError) {
+		t.Fatalf("numeric error = %v", err)
+	}
 }

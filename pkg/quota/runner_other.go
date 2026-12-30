@@ -23,6 +23,7 @@ func killGroupHard(pid int) {
 		return
 	}
 	if p, err := os.FindProcess(pid); err == nil {
+		defer func() { _ = p.Release() }()
 		_ = p.Kill()
 	}
 }

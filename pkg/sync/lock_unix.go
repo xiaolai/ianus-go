@@ -38,7 +38,7 @@ func acquireSyncLock(ctx context.Context, homeRoot string, provider account.Prov
 		return nil, err
 	}
 
-	fd, err := syscall.Open(lockPath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW, privateFilePerm)
+	fd, err := syscall.Open(lockPath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, privateFilePerm)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("%w: %q", ErrSymlinkRefused, lockPath)

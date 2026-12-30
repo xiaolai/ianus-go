@@ -51,7 +51,7 @@ func acquireAdvisoryFileLock(ctx context.Context, lockPath string) (fileLockHand
 		return nil, err
 	}
 
-	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, switchLockFilePerm)
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, switchLockFilePerm)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("%w: %q", ErrSymlinkRefused, lockPath)
@@ -101,7 +101,7 @@ func writeFileAtomicPrivate(target string, data []byte) error {
 		return fmt.Errorf("account: rand marker suffix: %w", err)
 	}
 	tmp := filepath.Join(dir, ".ianus-lock-state-"+hex.EncodeToString(rnd[:])+".tmp")
-	fd, err := syscall.Open(tmp, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW, switchLockFilePerm)
+	fd, err := syscall.Open(tmp, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, switchLockFilePerm)
 	if err != nil {
 		return fmt.Errorf("account: create marker temp %q: %w", tmp, err)
 	}

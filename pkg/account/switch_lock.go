@@ -211,15 +211,21 @@ func (l *SharedSwitchLock) ExecuteSwitch(ctx context.Context, plan SwitchPlan) (
 
 	snap, err := tx.Snapshot(ctx, plan.Snapshot)
 	if err != nil {
-		_ = tx.Release()
+		relErr := tx.Release()
 		rcpt.Phase = tx.Phase()
+		if relErr != nil {
+			return rcpt, errors.Join(err, relErr)
+		}
 		return rcpt, err
 	}
 	rcpt.PreviousAccount = snap.AccountID
 
 	if err := tx.DrainCheck(ctx, plan.DrainCheck); err != nil {
-		_ = tx.Release()
+		relErr := tx.Release()
 		rcpt.Phase = tx.Phase()
+		if relErr != nil {
+			return rcpt, errors.Join(err, relErr)
+		}
 		return rcpt, err
 	}
 
@@ -246,8 +252,12 @@ func (l *SharedSwitchLock) ExecuteSwitch(ctx context.Context, plan SwitchPlan) (
 	rcpt.VerifiedDigest = gotDigest
 
 	if err := tx.Commit(ctx, plan.Commit); err != nil {
+		relErr := tx.Release()
 		rcpt.Phase = tx.Phase()
 		rcpt.Desynced = rcpt.Phase == SwitchPhaseDesynced
+		if relErr != nil {
+			return rcpt, errors.Join(err, relErr)
+		}
 		return rcpt, err
 	}
 	rcpt.Phase = SwitchPhaseCommitted
