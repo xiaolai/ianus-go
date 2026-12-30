@@ -67,6 +67,20 @@ linters:
               desc: "rpc/ must remain storage-free"
             - pkg: "github.com/xiaolai/ianus-go/pkg/journal"
               desc: "rpc/ must not depend on journal/"
+        journal-isolation:
+          files:
+            - "**/pkg/journal/*.go"
+            - "**/pkg/journal/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "os/exec"
+              desc: "journal/ must not spawn processes"
+            - pkg: "net/http"
+              desc: "journal/ must not perform network I/O"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/proc"
+              desc: "journal/ must not depend on proc/"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/dialect"
+              desc: "journal/ must not depend on dialect/"
   exclusions:
     paths:
       - tests/consumer
