@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 
 	"github.com/xiaolai/ianus-go/pkg/ipc"
@@ -14,25 +17,50 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
 
-func defaultDaemonSocket(home string) string {
+const windowsPipePrefix = `\\.\pipe\`
+
+func isWindowsPipePath(p string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(p)), windowsPipePrefix)
+}
+
+func defaultDaemonSocketForOS(goos, home string) string {
+	if goos == "windows" {
+		sum := sha256.Sum256([]byte(filepath.Clean(home)))
+		return windowsPipePrefix + "ianus-" + hex.EncodeToString(sum[:4])
+	}
 	return filepath.Join(home, "run", "ianus.sock")
 }
 
-func resolveDaemonSocket(socketFlag, home string) (string, error) {
+func resolveDaemonSocketForOS(goos, socketFlag, home string) (string, error) {
 	if s := strings.TrimSpace(socketFlag); s != "" {
+		if goos == "windows" && isWindowsPipePath(s) {
+			return s, nil
+		}
 		return filepath.Abs(filepath.Clean(s))
 	}
-	return filepath.Abs(filepath.Clean(defaultDaemonSocket(home)))
+	def := defaultDaemonSocketForOS(goos, home)
+	if goos == "windows" {
+		return def, nil
+	}
+	return filepath.Abs(filepath.Clean(def))
+}
+
+func defaultDaemonSocket(home string) string {
+	return defaultDaemonSocketForOS(goruntime.GOOS, home)
+}
+
+func resolveDaemonSocket(socketFlag, home string) (string, error) {
+	return resolveDaemonSocketForOS(goruntime.GOOS, socketFlag, home)
 }
 
 func cmdDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	fs.Usage = func() {
 		_, _ = fmt.Fprintln(fs.Output(), "usage: ianus daemon [--socket <path>] [--db <path>] [--home <dir>] [--mode isolated|native] [--json]")
-		_, _ = fmt.Fprintln(fs.Output(), "serves owner-only local IPC (AF_UNIX on Unix; fail-closed elsewhere) until SIGINT/SIGTERM")
+		_, _ = fmt.Fprintln(fs.Output(), "serves owner-only local IPC (AF_UNIX on Unix; owner-SID Named Pipe on Windows; fail-closed elsewhere) until SIGINT/SIGTERM")
 		fs.PrintDefaults()
 	}
-	socketFlag := fs.String("socket", "", "IPC socket path (default <home>/run/ianus.sock; max 103 bytes on Unix)")
+	socketFlag := fs.String("socket", "", `IPC socket/pipe path (default <home>/run/ianus.sock on Unix max 103 bytes, \\.\pipe\ianus-<hash> on Windows)`)
 	dbFlag := fs.String("db", "", "SQLite journal path override (default <home>/runtime.db)")
 	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
 	mode := fs.String("mode", "isolated", "default isolation mode: isolated|native")
@@ -64,7 +92,7 @@ func cmdDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
-	if len(sockPath) > ipc.MaxSocketPathBytes {
+	if goruntime.GOOS != "windows" && len(sockPath) > ipc.MaxSocketPathBytes {
 		return fmt.Errorf("daemon socket path %q (%d bytes) exceeds %d-byte limit; pass --socket <short-path>", sockPath, len(sockPath), ipc.MaxSocketPathBytes)
 	}
 	if err := ipc.CheckServerSocket(ctx, sockPath); err != nil {

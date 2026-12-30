@@ -88,6 +88,12 @@ func Sync(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	unlock, err := acquireSyncLock(ctx, rp.homeRoot, req.Provider, req.AccountID)
+	if err != nil {
+		return Result{}, err
+	}
+	defer unlock()
+
 	entries, err := buildPlanEntries(ctx, req, rp, true)
 	if err != nil {
 		return Result{}, err
