@@ -1,0 +1,9 @@
+{
+  "id": 1,
+  "result": {
+    "userAgent": "ianus-go/0.180.0 (Mac OS 27.3.0; arm64) unknown (ianus-go; 0.0.1-dev)",
+    "codexHome": "/tmp/ianus-hermetic/codex_home",
+    "platformFamily": "unix",
+    "platformOs": "macos"
+  }
+}

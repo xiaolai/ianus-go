@@ -1,0 +1,32 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 30,
+  "duration_api_ms": 9,
+  "num_turns": 2,
+  "result": "Done.",
+  "stop_reason": "end_turn",
+  "terminal_reason": "completed",
+  "session_id": "00000000-0000-0000-0000-000000000010",
+  "total_cost_usd": 0.0003,
+  "usage": {
+    "input_tokens": 25,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 15
+  },
+  "permission_denials": [
+    {
+      "tool_name": "Write",
+      "tool_use_id": "toolu_perm_01",
+      "tool_input": {
+        "file_path": "/tmp/hermetic_should_not_write.txt",
+        "content": "nope"
+      }
+    }
+  ],
+  "api_error_status": null,
+  "uuid": "00000000-0000-0000-0000-000000000030",
+  "written_at": "2026-12-30T00:00:00.030Z"
+}

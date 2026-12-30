@@ -1,0 +1,10 @@
+{
+  "method": "remoteControl/status/changed",
+  "params": {
+    "status": "disabled",
+    "serverName": "hermetic-host.local",
+    "installationId": "00000000-0000-0000-0000-000000000000",
+    "environmentId": null
+  },
+  "emittedAtMs": 1700000000000
+}

@@ -1,0 +1,32 @@
+{
+  "type": "control_request",
+  "request_id": "00000000-0000-0000-0000-000000000020",
+  "request": {
+    "subtype": "can_use_tool",
+    "tool_name": "Write",
+    "display_name": "Write",
+    "input": {
+      "file_path": "/tmp/hermetic_should_not_write.txt",
+      "content": "nope"
+    },
+    "description": "/tmp/hermetic_should_not_write.txt",
+    "permission_suggestions": [
+      {
+        "type": "setMode",
+        "mode": "acceptEdits",
+        "destination": "session"
+      },
+      {
+        "type": "addDirectories",
+        "directories": [
+          "/tmp",
+          "/private/tmp"
+        ],
+        "destination": "session"
+      }
+    ],
+    "decision_reason": "Path is outside allowed working directories",
+    "decision_reason_type": "workingDir",
+    "tool_use_id": "toolu_perm_01"
+  }
+}

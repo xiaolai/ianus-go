@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "error": {
+    "code": -32603,
+    "message": "Failed to start Antigravity: language server failed to start: must not be absolute: /tmp/ianus-hermetic/agy_app_data"
+  }
+}
