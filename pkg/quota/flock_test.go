@@ -130,4 +130,23 @@ func TestReadRegularFileNoFollow_RefusesSymlinkAndOversize(t *testing.T) {
 	if _, err := ReadRegularFileNoFollow(sym, 1024); !errors.Is(err, ErrSymlinkRefused) {
 		t.Fatalf("symlink err = %v, want ErrSymlinkRefused", err)
 	}
+
+	// Real FIFO must fail immediately with ErrNotRegularFile without hanging on open(2).
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, rErr := ReadRegularFileNoFollow(fifoPath, 1024)
+		done <- rErr
+	}()
+	select {
+	case rErr := <-done:
+		if !errors.Is(rErr, ErrNotRegularFile) {
+			t.Fatalf("fifo err = %v, want ErrNotRegularFile", rErr)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("ReadRegularFileNoFollow hung on FIFO")
+	}
 }

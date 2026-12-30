@@ -27,6 +27,9 @@ func (p *Prober) probeAgy(ctx context.Context, req ProbeRequest) Observation {
 
 	env := resolveBaseEnv(req)
 	env = unsetEnvKeysAndPrefixes(env, agyScrubKeys, []string{"CLAY_"})
+	env = setEnv(env, "NO_BROWSER", "1")
+	env = setEnv(env, "GROK_NO_BROWSER", "1")
+	env = setEnv(env, "BROWSER", "/usr/bin/true")
 
 	if req.Account.Mode == state.IsolationIsolated {
 		profileDir := resolveProfileDir(req)
@@ -36,6 +39,9 @@ func (p *Prober) probeAgy(ctx context.Context, req ProbeRequest) Observation {
 			obs.AccountStatus = &AccountStatusSnapshot{AuthState: state.AuthLoggedOut}
 			return obs
 		}
+		// Do not pass --gemini-dir/--app-data-dir to agy 1.6.5 usage/login --status/models
+		// (verified live: rejected with rc=2); HOME=<profile_dir> + XDG_* is live-verified
+		// to isolate state without host Keychain leakage.
 		env = setEnv(env, "HOME", profileDir)
 		env = setEnv(env, "XDG_CONFIG_HOME", filepath.Join(profileDir, "xdg", "config"))
 		env = setEnv(env, "XDG_DATA_HOME", filepath.Join(profileDir, "xdg", "data"))

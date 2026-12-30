@@ -142,7 +142,8 @@ func ReadRegularFileNoFollow(path string, maxBytes int64) ([]byte, error) {
 		maxBytes = 1 << 20
 	}
 	clean := filepath.Clean(path)
-	fd, err := syscall.Open(clean, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	// O_NONBLOCK prevents open(2) from blocking indefinitely on a FIFO before Fstat rejects it.
+	fd, err := syscall.Open(clean, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("%w: %q", ErrSymlinkRefused, clean)

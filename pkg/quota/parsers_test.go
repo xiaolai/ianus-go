@@ -124,6 +124,25 @@ func TestParseCodexAccountAndRateLimits(t *testing.T) {
 		t.Fatalf("empty payload = (%+v, %v)", empty, err)
 	}
 
+	// ordinaryUsageAllowed:false or rateLimitReachedType != nil with zero buckets emits synthetic exhausted codex window.
+	for _, payload := range []string{
+		`{"ordinaryUsageAllowed":false,"rateLimits":null,"rateLimitsByLimitId":{}}`,
+		`{"rateLimitReachedType":"rate_limit_reached","rateLimitsByLimitId":{}}`,
+		`{"ordinaryUsageAllowed":false,"rateLimitsByLimitId":{"codex":null}}`,
+	} {
+		syn, err := quota.ParseCodexRateLimits([]byte(payload), quota.DefaultLowThresholdBP)
+		if err != nil {
+			t.Fatalf("synthetic exhausted payload %s err: %v", payload, err)
+		}
+		if !syn.Exhausted || len(syn.Windows) != 1 {
+			t.Fatalf("payload %s = %+v, want 1 synthetic exhausted window", payload, syn)
+		}
+		w := syn.Windows[0]
+		if w.ID != "codex" || w.Label != "codex" || w.RemainingPct == nil || *w.RemainingPct != 0 || w.UsedPct == nil || *w.UsedPct != 100 || w.Status != model.WindowExhausted {
+			t.Fatalf("payload %s bad synthetic window: %+v", payload, w)
+		}
+	}
+
 	// Codex models list.
 	models, err := quota.ParseCodexModels([]byte(`{"data":[{"id":"gpt-5.4","displayName":"GPT-5.4","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}`))
 	if err != nil || len(models) != 1 || models[0].ID != "gpt-5.4" || len(models[0].SupportsEffort) != 2 {
@@ -268,6 +287,23 @@ func TestParseGrokUsageAndWhoami(t *testing.T) {
 	pf, err := quota.ParseGrokUsage([]byte(`{"partialFailure":"Bearer sk-1234567890abcdefghij boom"}`), quota.DefaultLowThresholdBP)
 	if err != nil || pf.PartialFailure == nil || strings.Contains(*pf.PartialFailure, "sk-1234567890abcdefghij") {
 		t.Fatalf("partialFailure leaked or missing: %+v err=%v", pf, err)
+	}
+	for _, payload := range []string{
+		`{"partialFailure":{"userId":"user-123","message":"usage unavailable"}}`,
+		`{"partialFailure":["userId:user-123","secret"]}`,
+		`{"partialFailure":true}`,
+	} {
+		pfObj, err := quota.ParseGrokUsage([]byte(payload), quota.DefaultLowThresholdBP)
+		if err != nil || pfObj.PartialFailure == nil {
+			t.Fatalf("structured partialFailure %s missing summary: %+v err=%v", payload, pfObj, err)
+		}
+		if *pfObj.PartialFailure != "grok usage partial failure" || strings.Contains(*pfObj.PartialFailure, "user-123") || strings.Contains(*pfObj.PartialFailure, "{") {
+			t.Fatalf("structured partialFailure %s leaked raw JSON: %q", payload, *pfObj.PartialFailure)
+		}
+	}
+	pfEmpty, err := quota.ParseGrokUsage([]byte(`{"partialFailure":""}`), quota.DefaultLowThresholdBP)
+	if err != nil || pfEmpty.PartialFailure != nil {
+		t.Fatalf("empty string partialFailure must be nil: %+v err=%v", pfEmpty, err)
 	}
 
 	// Whoami prefers userId over email and discards raw PII.
