@@ -30,11 +30,13 @@ const (
 
 // Sentinel errors returned by Runtime methods.
 var (
-	ErrRuntimeClosed   = errors.New("runtime: closed")
-	ErrServerNotFound  = errors.New("runtime: server not found")
-	ErrSessionNotFound = errors.New("runtime: session not found")
-	ErrTurnNotFound    = errors.New("runtime: turn not found")
-	ErrDialectNotFound = errors.New("runtime: dialect not registered for provider")
+	ErrRuntimeClosed          = errors.New("runtime: closed")
+	ErrServerNotFound         = errors.New("runtime: server not found")
+	ErrSessionNotFound        = errors.New("runtime: session not found")
+	ErrTurnNotFound           = errors.New("runtime: turn not found")
+	ErrDialectNotFound        = errors.New("runtime: dialect not registered for provider")
+	ErrUnsupportedCapability  = dialect.ErrUnsupportedCapability
+	ErrServerCapacityExceeded = errors.New("runtime: server session capacity exceeded")
 )
 
 // Config configures the ianus-go runtime.
@@ -57,6 +59,8 @@ type Config struct {
 	AgyLockPath          string // overrides default <HomeDir>/locks/agy-auth.lock for native agy probes
 	ReadOnly             bool   // open an existing journal read-only without creating or migrating
 	SkipStartupReconcile bool
+	EnableClaudeACP      bool                      // opt-in default claude-acp-v1 instead of claudestream-v1 (default false)
+	MaxSessionsPerServer map[dialect.DialectID]int // optional per-dialect active session cap per server (<=0 means unlimited)
 }
 
 // DefaultConfig returns safe default runtime settings.
@@ -71,14 +75,17 @@ func DefaultConfig() Config {
 	}
 }
 
-// DefaultRegistry returns a Registry pre-wired with all 3 dialects covering all
-// 4 supported providers: codexapp (codex), acp (agy + grok), and claudestream (claude).
+// DefaultRegistry returns a Registry pre-wired with all supported dialects:
+// codexapp (codex), acp (agy, grok, gemini), claudestream (claude default),
+// and opt-in claude-acp-v1 (claude).
 func DefaultRegistry() *dialect.Registry {
 	return dialect.NewRegistry(
 		codexapp.New(),
 		acp.NewAgy(),
 		acp.NewGrok(),
+		acp.NewGemini(),
 		claudestream.New(),
+		acp.NewClaudeACPDialect(),
 	)
 }
 
@@ -107,6 +114,13 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.DBPath == "" && cfg.HomeDir != "" {
 		cfg.DBPath = filepath.Join(cfg.HomeDir, defaultDBFileName)
 	}
+	if cfg.MaxSessionsPerServer != nil {
+		cloned := make(map[dialect.DialectID]int, len(cfg.MaxSessionsPerServer))
+		for k, v := range cfg.MaxSessionsPerServer {
+			cloned[k] = v
+		}
+		cfg.MaxSessionsPerServer = cloned
+	}
 	return cfg
 }
 
@@ -120,6 +134,7 @@ type RegisterAccountRequest struct {
 // ServerOptions configures StartServer.
 type ServerOptions struct {
 	ExpectedGen     int64
+	DialectOverride dialect.DialectID
 	CWD             string
 	Model           string
 	ReasoningEffort string
@@ -159,6 +174,14 @@ type OpenSessionRequest struct {
 	ResumeNativeID string
 	Env            map[string]string
 	ServerOpts     ServerOptions
+}
+
+// ForkSessionRequest forks an existing logical session into a new session.
+type ForkSessionRequest struct {
+	SessionID       string // optional; auto-generated when empty
+	SourceSessionID string // required logical session ID to fork from
+	CWD             string // optional; defaults to source session CWD
+	Model           string
 }
 
 // Session describes an active or persisted logical session.

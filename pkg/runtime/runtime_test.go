@@ -17,6 +17,7 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/approval"
+	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/journal"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 	"github.com/xiaolai/ianus-go/pkg/state"
@@ -54,9 +55,12 @@ func runFakeACP() {
 			write(map[string]any{
 				"jsonrpc": "2.0", "id": msg.ID,
 				"result": map[string]any{
-					"protocolVersion":   1,
-					"agentInfo":         map[string]any{"name": "fake-agy", "version": "1.0.0"},
-					"agentCapabilities": map[string]any{"loadSession": true},
+					"protocolVersion": 1,
+					"agentInfo":       map[string]any{"name": "fake-agy", "version": "1.0.0"},
+					"agentCapabilities": map[string]any{
+						"loadSession":         true,
+						"sessionCapabilities": map[string]any{"fork": map[string]any{}},
+					},
 				},
 			})
 		case "session/new":
@@ -64,6 +68,12 @@ func runFakeACP() {
 			write(map[string]any{
 				"jsonrpc": "2.0", "id": msg.ID,
 				"result": map[string]any{"sessionId": lastSess},
+			})
+		case "session/fork":
+			srcID, _ := msg.Params["sessionId"].(string)
+			write(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{"sessionId": srcID + "-forked"},
 			})
 		case "session/prompt":
 			sid, _ := msg.Params["sessionId"].(string)
@@ -380,5 +390,122 @@ func TestRuntimeStartupReconcile(t *testing.T) {
 	rep := rt.StartupReport()
 	if rep.LostLeases != 1 || rep.LostTurns != 1 || rep.DetachedServers != 1 {
 		t.Fatalf("unexpected StartupReport: %+v", rep)
+	}
+}
+
+func TestRuntimeGeminiClaudeACPOptInAndForkE2E(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	captureFile := filepath.Join(t.TempDir(), "gemini-launch.txt")
+	geminiWrapper := filepath.Join(t.TempDir(), "fake-gemini.sh")
+	geminiBody := "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$GEMINI_CLI_HOME\" > \"" + captureFile + "\"\n" + envFakeACP + "=1 exec \"" + exe + "\" \"$@\"\n"
+	if err := os.WriteFile(geminiWrapper, []byte(geminiBody), 0o700); err != nil { //nolint:gosec // executable test wrapper script
+		t.Fatalf("write gemini wrapper: %v", err)
+	}
+	claudeACPWrapper := newFakeWrapper(t)
+
+	home := t.TempDir()
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = home
+	cfg.KillGrace = 200 * time.Millisecond
+	cfg.GOOS = "darwin"
+	cfg.EnableClaudeACP = true
+	cfg.BinaryOverrides = map[account.Provider]string{
+		account.ProviderGemini: geminiWrapper,
+		account.ProviderClaude: claudeACPWrapper,
+	}
+
+	rt, err := runtime.Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if cErr := rt.Close(context.Background()); cErr != nil {
+			t.Errorf("Close: %v", cErr)
+		}
+	}()
+
+	// 1. Gemini ACP: verify --acp, GEMINI_CLI_HOME, OpenSession, ForkSession, and RunTurn on forked session.
+	gemAcct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "acct-gem-e2e",
+			Provider:  account.ProviderGemini,
+			Mode:      state.IsolationIsolated,
+			AuthState: state.AuthLoggedIn,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount gemini: %v", err)
+	}
+	gemSess, err := rt.OpenSession(ctx, runtime.OpenSessionRequest{AccountID: gemAcct.AccountID, CWD: home})
+	if err != nil {
+		t.Fatalf("OpenSession gemini: %v", err)
+	}
+	if gemSess.Dialect != string(dialect.DialectACP) {
+		t.Fatalf("gemini dialect = %q, want acp-v1", gemSess.Dialect)
+	}
+	captured, err := os.ReadFile(captureFile) //nolint:gosec // test temp file
+	if err != nil {
+		t.Fatalf("read gemini capture: %v", err)
+	}
+	wantCapture := "--acp|" + filepath.Join(gemAcct.ProfileDir, "gemini_home")
+	if strings.TrimSpace(string(captured)) != wantCapture {
+		t.Fatalf("gemini launch = %q, want %q", strings.TrimSpace(string(captured)), wantCapture)
+	}
+	forkedGem, err := rt.ForkSession(ctx, runtime.ForkSessionRequest{SourceSessionID: gemSess.SessionID})
+	if err != nil {
+		t.Fatalf("ForkSession gemini: %v", err)
+	}
+	if forkedGem.NativeID != gemSess.NativeID+"-forked" {
+		t.Fatalf("forked native id = %q, want %q", forkedGem.NativeID, gemSess.NativeID+"-forked")
+	}
+	turnRes, err := rt.RunTurn(ctx, runtime.RunTurnRequest{
+		SessionID: forkedGem.SessionID,
+		Prompt:    "fork-turn",
+	})
+	if err != nil || turnRes.Result.Summary != "echo:fork-turn" {
+		t.Fatalf("RunTurn on forked gemini session: res=%+v err=%v", turnRes, err)
+	}
+
+	// 2. Claude ACP opt-in via EnableClaudeACP=true and DialectOverride=claude-acp-v1.
+	claudeAcct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "acct-claude-acp-e2e",
+			Provider:  account.ProviderClaude,
+			Mode:      state.IsolationIsolated,
+			AuthState: state.AuthLoggedIn,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount claude: %v", err)
+	}
+	clSrv, err := rt.StartServer(ctx, claudeAcct.AccountID, runtime.ServerOptions{
+		CWD:             home,
+		DialectOverride: dialect.DialectClaudeACP,
+	})
+	if err != nil {
+		t.Fatalf("StartServer claude-acp-v1: %v", err)
+	}
+	if clSrv.Dialect != string(dialect.DialectClaudeACP) {
+		t.Fatalf("claude server dialect = %q, want claude-acp-v1", clSrv.Dialect)
+	}
+	clSess, err := rt.OpenSession(ctx, runtime.OpenSessionRequest{ServerID: clSrv.ServerID, CWD: home})
+	if err != nil {
+		t.Fatalf("OpenSession claude-acp-v1: %v", err)
+	}
+	if clSess.Dialect != string(dialect.DialectClaudeACP) {
+		t.Fatalf("claude session dialect = %q, want claude-acp-v1", clSess.Dialect)
+	}
+	clFork, err := rt.ForkSession(ctx, runtime.ForkSessionRequest{SourceSessionID: clSess.SessionID})
+	if err != nil {
+		t.Fatalf("ForkSession claude-acp-v1: %v", err)
+	}
+	if clFork.Dialect != string(dialect.DialectClaudeACP) {
+		t.Fatalf("forked claude session dialect = %q, want claude-acp-v1", clFork.Dialect)
 	}
 }

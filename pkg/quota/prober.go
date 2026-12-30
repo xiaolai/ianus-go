@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +22,8 @@ const (
 	DefaultGrokTimeout = 30 * time.Second
 	// DefaultClaudeTimeout is the per-probe deadline budget for claude.
 	DefaultClaudeTimeout = 10 * time.Second
+	// DefaultGeminiTimeout is the per-probe deadline budget for gemini.
+	DefaultGeminiTimeout = 15 * time.Second
 )
 
 // CodexWarmPayload carries raw JSON results returned by a warm Tier 1
@@ -51,6 +52,7 @@ type Prober struct {
 	AgyBinary    string
 	GrokBinary   string
 	ClaudeBinary string
+	GeminiBinary string
 
 	mu      sync.RWMutex
 	plugins map[account.Provider]Plugin
@@ -94,6 +96,8 @@ func DefaultTimeout(provider account.Provider) time.Duration {
 		return DefaultGrokTimeout
 	case account.ProviderClaude:
 		return DefaultClaudeTimeout
+	case account.ProviderGemini:
+		return DefaultGeminiTimeout
 	default:
 		return DefaultCodexTimeout
 	}
@@ -141,6 +145,8 @@ func (p *Prober) Probe(ctx context.Context, req ProbeRequest) (obs Observation) 
 		return p.probeGrok(probeCtx, req)
 	case account.ProviderClaude:
 		return p.probeClaude(probeCtx, req)
+	case account.ProviderGemini:
+		return p.probeGemini(probeCtx, req)
 	default:
 		if req.UsePlugin {
 			if pl, ok := p.Plugin(req.Account.Provider); ok {
@@ -322,70 +328,10 @@ func buildMinimalIsolatedEnv(provider account.Provider, profileDir string) []str
 		env = append(env, "GROK_HOME="+filepath.Join(profileDir, "grok_home"))
 	case account.ProviderClaude:
 		env = append(env, "CLAUDE_CONFIG_DIR="+filepath.Join(profileDir, "claude_config"))
+	case account.ProviderGemini:
+		env = append(env, "GEMINI_CLI_HOME="+filepath.Join(profileDir, "gemini_home"))
 	case account.ProviderAgy:
 		env = setEnv(env, "HOME", profileDir)
 	}
 	return env
-}
-
-func getEnv(env []string, key string) (string, bool) {
-	prefix := key + "="
-	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			return strings.TrimPrefix(entry, prefix), true
-		}
-	}
-	return "", false
-}
-
-func setEnv(env []string, key, val string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
-	replaced := false
-	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			if !replaced {
-				out = append(out, prefix+val)
-				replaced = true
-			}
-			continue
-		}
-		out = append(out, entry)
-	}
-	if !replaced {
-		out = append(out, prefix+val)
-	}
-	return out
-}
-
-func unsetEnvKeysAndPrefixes(env []string, keys []string, prefixes []string) []string {
-	keySet := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		keySet[k] = struct{}{}
-	}
-	out := make([]string, 0, len(env))
-	for _, entry := range env {
-		k, _, _ := strings.Cut(entry, "=")
-		if _, blocked := keySet[k]; blocked {
-			continue
-		}
-		drop := false
-		for _, pfx := range prefixes {
-			if strings.HasPrefix(k, pfx) {
-				drop = true
-				break
-			}
-		}
-		if !drop {
-			out = append(out, entry)
-		}
-	}
-	return out
-}
-
-func firstNonEmpty(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return a
-	}
-	return b
 }

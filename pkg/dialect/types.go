@@ -22,6 +22,7 @@ const (
 	DialectCodexApp     DialectID = "codexapp-v1"
 	DialectACP          DialectID = "acp-v1"
 	DialectClaudeStream DialectID = "claudestream-v1"
+	DialectClaudeACP    DialectID = "claude-acp-v1"
 )
 
 // Provider identifies a supported CLI agent provider.
@@ -32,6 +33,7 @@ const (
 	ProviderAgy    Provider = "agy"
 	ProviderGrok   Provider = "grok"
 	ProviderClaude Provider = "claude"
+	ProviderGemini Provider = "gemini"
 )
 
 // Default client identification sent during protocol handshakes.
@@ -129,6 +131,15 @@ type ResumeSessionRequest struct {
 	SessionID string
 	NativeID  string
 	CWD       string
+}
+
+// ForkSessionRequest forks an existing native session into a new native session.
+type ForkSessionRequest struct {
+	SessionID      string
+	SourceNativeID string
+	CWD            string
+	Model          string
+	Env            map[string]string
 }
 
 // StartTurnRequest executes one prompt turn inside an active session.
@@ -251,6 +262,12 @@ type SessionClient interface {
 	Done() <-chan struct{}
 }
 
+// ForkClient is an optional interface implemented by SessionClient dialects
+// that support native session forking (for example ACP session/fork).
+type ForkClient interface {
+	ForkSession(ctx context.Context, req ForkSessionRequest) (nativeID string, err error)
+}
+
 // Dialect implements launch planning and wire attachment for one provider dialect.
 type Dialect interface {
 	ID() DialectID
@@ -263,14 +280,15 @@ type Dialect interface {
 
 // Error sentinels returned by dialect implementations.
 var (
-	ErrAuthRequired        = errors.New("dialect: authentication required")
-	ErrMethodNotFound      = errors.New("dialect: method not found")
-	ErrInvalidLaunchConfig = errors.New("dialect: invalid launch configuration")
-	ErrUnsupported         = errors.New("dialect: unsupported operation")
-	ErrProtocol            = errors.New("dialect: protocol error")
-	ErrTurnInProgress      = errors.New("dialect: turn already in progress")
-	ErrTurnNotFound        = errors.New("dialect: turn not found")
-	ErrClientClosed        = errors.New("dialect: client closed")
+	ErrAuthRequired          = errors.New("dialect: authentication required")
+	ErrMethodNotFound        = errors.New("dialect: method not found")
+	ErrInvalidLaunchConfig   = errors.New("dialect: invalid launch configuration")
+	ErrUnsupported           = errors.New("dialect: unsupported operation")
+	ErrUnsupportedCapability = fmt.Errorf("%w: capability not supported", ErrUnsupported)
+	ErrProtocol              = errors.New("dialect: protocol error")
+	ErrTurnInProgress        = errors.New("dialect: turn already in progress")
+	ErrTurnNotFound          = errors.New("dialect: turn not found")
+	ErrClientClosed          = errors.New("dialect: client closed")
 )
 
 // AuthError indicates the provider rejected an operation with an auth-required error.

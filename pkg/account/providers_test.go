@@ -16,8 +16,8 @@ import (
 
 func TestCapabilityMatrixAndDialects(t *testing.T) {
 	matrix := account.CapabilityMatrix()
-	if len(matrix) != 8 {
-		t.Fatalf("len(CapabilityMatrix) = %d, want 8", len(matrix))
+	if len(matrix) != 10 {
+		t.Fatalf("len(CapabilityMatrix) = %d, want 10", len(matrix))
 	}
 	for _, p := range []account.Provider{account.ProviderCodex, account.ProviderAgy, account.ProviderGrok, account.ProviderClaude} {
 		d := account.LookupCapability(p, "darwin")
@@ -38,6 +38,15 @@ func TestCapabilityMatrixAndDialects(t *testing.T) {
 			t.Fatalf("%s keychain cap mismatch: %v", p, caps)
 		}
 	}
+	for _, goos := range []string{"darwin", "linux"} {
+		g := account.LookupCapability(account.ProviderGemini, goos)
+		if g.Status != account.StatusUnverifiedOffline || g.Capability != account.CapDirIsolated {
+			t.Fatalf("%s gemini = %+v, want StatusUnverifiedOffline", goos, g)
+		}
+	}
+	if caps := account.AllCapabilitiesFor(account.ProviderGemini, "darwin"); !slices.Contains(caps, account.CapOSKeychainShared) || !slices.Contains(caps, account.CapDirIsolated) {
+		t.Fatalf("gemini caps mismatch: %v", caps)
+	}
 	if u := account.LookupCapability(account.ProviderCodex, "plan9"); u.Status != account.StatusUnsupported {
 		t.Fatalf("unknown OS = %+v, want StatusUnsupported", u)
 	}
@@ -45,6 +54,7 @@ func TestCapabilityMatrixAndDialects(t *testing.T) {
 		account.ProviderCodex:  "codexapp-v1",
 		account.ProviderAgy:    "acp-v1",
 		account.ProviderGrok:   "acp-v1",
+		account.ProviderGemini: "acp-v1",
 		account.ProviderClaude: "claudestream-v1",
 	}
 	for p, want := range dialects {
@@ -345,6 +355,7 @@ func TestScrubNativeEnv(t *testing.T) {
 		"CODEX_HOME=/drop/codex",
 		"CLAUDE_CONFIG_DIR=/drop/claude",
 		"GROK_HOME=/drop/grok",
+		"GEMINI_CLI_HOME=/drop/gemini",
 		"GEMINI_API_KEY=drop-7",
 		"GOOGLE_API_KEY=drop-8",
 		"XAI_API_KEY=drop-9",
@@ -372,5 +383,43 @@ func TestScrubNativeEnv(t *testing.T) {
 	}
 	if empty := account.ScrubNativeEnv(nil); empty == nil || len(empty) != 0 {
 		t.Fatalf("ScrubNativeEnv(nil) = %#v, want non-nil empty slice", empty)
+	}
+}
+
+func TestGeminiIsolatedLayoutAndLaunchArgs(t *testing.T) {
+	ctx := context.Background()
+	_, adapter := openTestStore(t)
+	mgr := account.NewManager(account.Config{HomeRoot: t.TempDir(), GOOS: "darwin"}, adapter, nil)
+
+	acct, err := mgr.Register(ctx, account.RegisterRequest{
+		AccountID: "gemini-01",
+		Provider:  account.ProviderGemini,
+		Mode:      state.IsolationIsolated,
+		AuthState: state.AuthLoggedIn,
+	})
+	if err != nil {
+		t.Fatalf("register gemini: %v", err)
+	}
+	rp, err := mgr.Resolve(ctx, acct.AccountID, acct.Generation)
+	if err != nil {
+		t.Fatalf("resolve gemini: %v", err)
+	}
+	wantVendor := filepath.Join(acct.ProfileDir, "gemini_home")
+	if rp.VendorHome != wantVendor {
+		t.Fatalf("VendorHome = %q, want %q", rp.VendorHome, wantVendor)
+	}
+	kv := envToMap(rp.Env)
+	if kv["GEMINI_CLI_HOME"] != wantVendor {
+		t.Fatalf("GEMINI_CLI_HOME = %q, want %q", kv["GEMINI_CLI_HOME"], wantVendor)
+	}
+	if kv["HOME"] != rp.HomeDir {
+		t.Fatalf("HOME = %q, want %q", kv["HOME"], rp.HomeDir)
+	}
+	args, err := rp.LaunchArgs()
+	if err != nil {
+		t.Fatalf("LaunchArgs: %v", err)
+	}
+	if !slices.Equal(args, []string{"--acp"}) {
+		t.Fatalf("gemini args = %v, want [--acp]", args)
 	}
 }

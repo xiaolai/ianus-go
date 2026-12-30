@@ -111,6 +111,9 @@ func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Ses
 	if !ok {
 		return Session{}, fmt.Errorf("%w: %s", ErrServerNotFound, serverID)
 	}
+	if req.ServerOpts.DialectOverride != "" && att.key.Dialect != string(req.ServerOpts.DialectOverride) {
+		return Session{}, fmt.Errorf("%w: server %s uses dialect %q, requested %q", ErrDialectNotFound, serverID, att.key.Dialect, req.ServerOpts.DialectOverride)
+	}
 	sid := req.SessionID
 	if sid == "" {
 		sid = fmt.Sprintf("sess-%d-%d", rt.now().UnixNano(), rt.nextSessionID.Add(1))
@@ -118,10 +121,15 @@ func (rt *Runtime) openSession(ctx context.Context, req OpenSessionRequest) (Ses
 	if _, err := rt.accounts.VerifyOwnership(ctx, att.profile.Account.AccountID, att.profile.Account.Generation, att.profile.Account.IdentityDigest); err != nil {
 		return Session{}, err
 	}
+	releaseSlot, err := rt.reserveServerSessionSlot(ctx, serverID, dialect.DialectID(att.key.Dialect))
+	if err != nil {
+		return Session{}, err
+	}
+	defer releaseSlot()
+
 	var (
 		nativeID   string
 		startedNew bool
-		err        error
 	)
 	if req.ResumeNativeID != "" {
 		nativeID = req.ResumeNativeID

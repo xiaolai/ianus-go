@@ -21,23 +21,34 @@ const (
 	protocolVersion   = "1"
 )
 
-// Dialect implements dialect.Dialect for ACP v1 providers (agy and grok).
+// Dialect implements dialect.Dialect for ACP v1 providers (agy, grok, gemini, and opt-in claude-acp-v1).
 type Dialect struct {
-	provider dialect.Provider
+	provider  dialect.Provider
+	dialectID dialect.DialectID
 }
 
 // NewAgy returns an ACP v1 dialect configured for Antigravity (agy 1.6.5).
 func NewAgy() *Dialect {
-	return &Dialect{provider: dialect.ProviderAgy}
+	return &Dialect{provider: dialect.ProviderAgy, dialectID: dialect.DialectACP}
 }
 
 // NewGrok returns an ACP v1 dialect configured for Grok (grok 2.0.31).
 func NewGrok() *Dialect {
-	return &Dialect{provider: dialect.ProviderGrok}
+	return &Dialect{provider: dialect.ProviderGrok, dialectID: dialect.DialectACP}
 }
 
-// ID returns DialectACP.
-func (*Dialect) ID() dialect.DialectID { return dialect.DialectACP }
+// NewGemini returns an ACP v1 dialect configured for Gemini CLI (gemini --acp).
+func NewGemini() *Dialect {
+	return &Dialect{provider: dialect.ProviderGemini, dialectID: dialect.DialectACP}
+}
+
+// ID returns DialectACP (or DialectClaudeACP for NewClaudeACPDialect).
+func (d *Dialect) ID() dialect.DialectID {
+	if d.dialectID != "" {
+		return d.dialectID
+	}
+	return dialect.DialectACP
+}
 
 // Provider returns ProviderAgy or ProviderGrok.
 func (d *Dialect) Provider() dialect.Provider { return d.provider }
@@ -68,7 +79,29 @@ func (d *Dialect) Capabilities() dialect.Capabilities {
 			Usage:       true,
 			AuthMethods: []string{"grok.com"},
 		}
-	case dialect.ProviderCodex, dialect.ProviderClaude:
+	case dialect.ProviderGemini:
+		return dialect.Capabilities{
+			Resume:      true,
+			Fork:        false,
+			Approvals:   true,
+			Interrupt:   true,
+			Streaming:   true,
+			Usage:       true,
+			AuthMethods: []string{"oauth-personal", "gemini-api-key"},
+		}
+	case dialect.ProviderClaude:
+		if d.ID() == dialect.DialectClaudeACP {
+			return dialect.Capabilities{
+				Resume:    true,
+				Fork:      false,
+				Approvals: true,
+				Interrupt: true,
+				Streaming: true,
+				Usage:     true,
+			}
+		}
+		return dialect.Capabilities{}
+	case dialect.ProviderCodex:
 		return dialect.Capabilities{}
 	default:
 		return dialect.Capabilities{}
@@ -82,7 +115,14 @@ func (d *Dialect) BuildLaunchPlan(profile dialect.Profile, opts dialect.LaunchOp
 		return buildAgyLaunchPlan(profile, opts)
 	case dialect.ProviderGrok:
 		return buildGrokLaunchPlan(profile, opts)
-	case dialect.ProviderCodex, dialect.ProviderClaude:
+	case dialect.ProviderGemini:
+		return buildGeminiLaunchPlan(profile, opts)
+	case dialect.ProviderClaude:
+		if d.ID() == dialect.DialectClaudeACP {
+			return buildClaudeACPLaunchPlan(profile, opts)
+		}
+		return dialect.LaunchPlan{}, fmt.Errorf("%w: unsupported ACP provider %q", dialect.ErrInvalidLaunchConfig, d.provider)
+	case dialect.ProviderCodex:
 		return dialect.LaunchPlan{}, fmt.Errorf("%w: unsupported ACP provider %q", dialect.ErrInvalidLaunchConfig, d.provider)
 	default:
 		return dialect.LaunchPlan{}, fmt.Errorf("%w: unsupported ACP provider %q", dialect.ErrInvalidLaunchConfig, d.provider)
@@ -159,6 +199,34 @@ func buildGrokLaunchPlan(profile dialect.Profile, opts dialect.LaunchOptions) (d
 	}, nil
 }
 
+func buildGeminiLaunchPlan(profile dialect.Profile, opts dialect.LaunchOptions) (dialect.LaunchPlan, error) {
+	env := dialect.CopyEnv(profile.Env)
+	if profile.Mode == state.IsolationIsolated {
+		hasGeminiHome := envHasNonEmpty(env, "GEMINI_CLI_HOME") || strings.TrimSpace(profile.VendorHome) != ""
+		hasHome := envHasNonEmpty(env, "HOME") || strings.TrimSpace(profile.HomeDir) != ""
+		if !hasGeminiHome || !hasHome {
+			return dialect.LaunchPlan{}, fmt.Errorf("%w: gemini isolated mode requires both GEMINI_CLI_HOME and HOME", dialect.ErrInvalidLaunchConfig)
+		}
+		if !envHasNonEmpty(env, "GEMINI_CLI_HOME") && strings.TrimSpace(profile.VendorHome) != "" {
+			env = append(env, "GEMINI_CLI_HOME="+profile.VendorHome)
+		}
+		if !envHasNonEmpty(env, "HOME") && strings.TrimSpace(profile.HomeDir) != "" {
+			env = append(env, "HOME="+profile.HomeDir)
+		}
+	}
+	args := []string{"--acp"}
+	if opts.Model != "" {
+		args = append(args, "-m", opts.Model)
+	}
+	args = append(args, opts.ExtraFlags...)
+	return dialect.LaunchPlan{
+		Binary: dialect.ResolveBinary(opts.BinaryPath, "gemini"),
+		Args:   args,
+		Env:    env,
+		Dir:    opts.CWD,
+	}, nil
+}
+
 // ValidateAgyAppDataRel rejects absolute paths and traversal segments for agy --app-data-dir.
 func ValidateAgyAppDataRel(rel string) error {
 	if rel == "" {
@@ -191,7 +259,7 @@ func (d *Dialect) Attach(_ context.Context, tr dialect.Transport, cb dialect.Cal
 	if tr.ReadCloser == nil || tr.WriteCloser == nil {
 		return nil, errors.New("acp: transport read/write streams must be non-nil")
 	}
-	return newClient(d.provider, tr, cb, opts), nil
+	return newClient(d.provider, d.ID(), tr, cb, opts), nil
 }
 
 type transportRWC struct {

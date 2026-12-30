@@ -27,12 +27,13 @@ const (
 	ProviderAgy    Provider = "agy"
 	ProviderGrok   Provider = "grok"
 	ProviderClaude Provider = "claude"
+	ProviderGemini Provider = "gemini"
 )
 
-// Valid reports whether p is one of the four supported provider identifiers.
+// Valid reports whether p is one of the five supported provider identifiers.
 func (p Provider) Valid() bool {
 	switch p {
-	case ProviderCodex, ProviderAgy, ProviderGrok, ProviderClaude:
+	case ProviderCodex, ProviderAgy, ProviderGrok, ProviderClaude, ProviderGemini:
 		return true
 	default:
 		return false

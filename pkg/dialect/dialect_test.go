@@ -39,7 +39,10 @@ func TestRegistryLookup(t *testing.T) {
 	d1 := stubDialect{id: dialect.DialectCodexApp, provider: dialect.ProviderCodex}
 	d2 := stubDialect{id: dialect.DialectACP, provider: dialect.ProviderAgy}
 	d3 := stubDialect{id: dialect.DialectACP, provider: dialect.ProviderGrok}
-	reg := dialect.NewRegistry(d1, d2, d3, nil)
+	d4 := stubDialect{id: dialect.DialectACP, provider: dialect.ProviderGemini}
+	d5 := stubDialect{id: dialect.DialectClaudeStream, provider: dialect.ProviderClaude}
+	d6 := stubDialect{id: dialect.DialectClaudeACP, provider: dialect.ProviderClaude}
+	reg := dialect.NewRegistry(d1, d2, d3, d4, d5, d6, nil)
 
 	if got, ok := reg.Get(dialect.DialectCodexApp); !ok || got.Provider() != dialect.ProviderCodex {
 		t.Fatalf("Get(codexapp) = (%v, %v), want codex", got, ok)
@@ -53,11 +56,20 @@ func TestRegistryLookup(t *testing.T) {
 	if got, ok := reg.ForProvider(dialect.ProviderGrok); !ok || got.ID() != dialect.DialectACP {
 		t.Fatalf("ForProvider(grok) = (%v, %v), want acp-v1", got, ok)
 	}
-	if _, ok := reg.ForProvider(dialect.ProviderClaude); ok {
-		t.Fatal("expected claude lookup to miss")
+	if got, ok := reg.ForProvider(dialect.ProviderGemini); !ok || got.ID() != dialect.DialectACP {
+		t.Fatalf("ForProvider(gemini) = (%v, %v), want acp-v1", got, ok)
 	}
-	if len(reg.List()) != 3 {
-		t.Fatalf("len(List()) = %d, want 3", len(reg.List()))
+	if got, ok := reg.ForProvider(dialect.ProviderClaude); !ok || got.ID() != dialect.DialectClaudeStream {
+		t.Fatalf("ForProvider(claude) = (%v, %v), want claudestream-v1 default", got, ok)
+	}
+	if got, ok := reg.ForProviderDialect(dialect.ProviderClaude, dialect.DialectClaudeACP); !ok || got.ID() != dialect.DialectClaudeACP {
+		t.Fatalf("ForProviderDialect(claude, claude-acp-v1) = (%v, %v), want claude-acp-v1", got, ok)
+	}
+	if _, ok := reg.ForProviderDialect(dialect.ProviderClaude, dialect.DialectCodexApp); ok {
+		t.Fatal("expected mismatched provider/dialect lookup to miss")
+	}
+	if len(reg.List()) != 6 {
+		t.Fatalf("len(List()) = %d, want 6", len(reg.List()))
 	}
 }
 
