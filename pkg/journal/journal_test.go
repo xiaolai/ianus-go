@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -48,15 +49,19 @@ func TestOpenSchemaPermissionsAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("db dir perm = %o, want 0700", perm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("db dir perm = %o, want 0700", perm)
+		}
 	}
 	dbInfo, err := os.Stat(dbPath)
 	if err != nil {
 		t.Fatalf("stat db: %v", err)
 	}
-	if perm := dbInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("db file perm = %o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := dbInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("db file perm = %o, want 0600", perm)
+		}
 	}
 
 	var userVersion int
@@ -495,8 +500,33 @@ func TestHardeningLatestSeqMaxSeqEmptySlicesAndIndexes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat %s: %v", p, err)
 		}
-		if fi.Mode().Perm() != 0o600 {
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 			t.Fatalf("%s perm = %o, want 0600", p, fi.Mode().Perm())
+		}
+	}
+}
+
+func TestBuildDSNWindowsDrivePath(t *testing.T) {
+	dsn := buildDSN("C:/Users/a/ianus.db", false, 5*time.Second)
+	if !strings.HasPrefix(dsn, "file:///C:/Users/a/ianus.db?") {
+		t.Fatalf("buildDSN drive path = %q, want prefix file:///C:/Users/a/ianus.db?", dsn)
+	}
+	roDSN := buildReadOnlyDSN("C:/Users/a/ianus.db", 5*time.Second)
+	if !strings.HasPrefix(roDSN, "file:///C:/Users/a/ianus.db?") {
+		t.Fatalf("buildReadOnlyDSN drive path = %q, want prefix file:///C:/Users/a/ianus.db?", roDSN)
+	}
+	unixDSN := buildDSN("/tmp/my dir/ianus.db", false, 5*time.Second)
+	if !strings.HasPrefix(unixDSN, "file:///tmp/my%20dir/ianus.db?") {
+		t.Fatalf("buildDSN unix path with space = %q, want prefix file:///tmp/my%%20dir/ianus.db?", unixDSN)
+	}
+	if runtime.GOOS == "windows" {
+		winDSN := buildDSN(`C:\Users\a\ianus.db`, false, 5*time.Second)
+		if !strings.HasPrefix(winDSN, "file:///C:/Users/a/ianus.db?") {
+			t.Fatalf("buildDSN backslash path = %q, want prefix file:///C:/Users/a/ianus.db?", winDSN)
+		}
+		winRO := buildReadOnlyDSN(`C:\Users\a\ianus.db`, 5*time.Second)
+		if !strings.HasPrefix(winRO, "file:///C:/Users/a/ianus.db?") {
+			t.Fatalf("buildReadOnlyDSN backslash path = %q, want prefix file:///C:/Users/a/ianus.db?", winRO)
 		}
 	}
 }

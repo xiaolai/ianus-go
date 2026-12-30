@@ -64,8 +64,13 @@ func resolveSymlinksAbs(p string, depth int) (string, error) {
 		return "", fmt.Errorf("%w: symlink loop resolving %q", ErrSymlinkRefused, p)
 	}
 	sep := string(filepath.Separator)
-	parts := strings.Split(strings.TrimPrefix(p, sep), sep)
-	cur := sep
+	if sep != "/" {
+		p = strings.ReplaceAll(p, "/", sep)
+	}
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	cur := vol + sep
+	parts := strings.Split(strings.TrimPrefix(rest, sep), sep)
 	for i, seg := range parts {
 		switch seg {
 		case "", ".":
@@ -91,7 +96,11 @@ func resolveSymlinksAbs(p string, depth int) (string, error) {
 				return "", fmt.Errorf("account: readlink %q: %w", next, err)
 			}
 			if !filepath.IsAbs(target) {
-				target = cur + sep + target
+				if targetVol := filepath.VolumeName(target); targetVol == "" && strings.HasPrefix(target, sep) {
+					target = filepath.VolumeName(cur) + target
+				} else {
+					target = cur + sep + target
+				}
 			}
 			if i+1 < len(parts) {
 				target = target + sep + strings.Join(parts[i+1:], sep)
@@ -164,7 +173,11 @@ func rejectLeafSymlink(p string) error {
 		}
 		return fmt.Errorf("account: lstat %q: %w", clean, err)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
+	isLink, err := isReparsePath(clean, fi)
+	if err != nil {
+		return err
+	}
+	if isLink {
 		return fmt.Errorf("%w: %q", ErrSymlinkRefused, clean)
 	}
 	return nil

@@ -49,9 +49,11 @@ func walkSourceDir(
 			rel = path.Join(relDir, name)
 		}
 		absPath := filepath.Join(absDir, name)
-		mode := de.Type()
-
-		if mode&os.ModeSymlink != 0 {
+		isLink, linkErr := isDirEntryReparse(absPath, de)
+		if linkErr != nil {
+			return linkErr
+		}
+		if isLink {
 			if shouldEnterDir(req.Provider, rel) {
 				return fmt.Errorf("%w: %q", ErrSymlinkRefused, absPath)
 			}

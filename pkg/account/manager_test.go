@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -85,6 +86,7 @@ func TestNativeZeroMutation(t *testing.T) {
 	before := snapshotDir(t, mockNative)
 
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	mgr := account.NewManager(account.Config{HomeRoot: filepath.Join(t.TempDir(), "codices"), GOOS: "darwin"}, adapter, nil)
 	acct, err := mgr.Register(ctx, account.RegisterRequest{
 		AccountID: "codex-native",
@@ -287,6 +289,7 @@ func TestRegisterOverlapTxAndConcurrent(t *testing.T) {
 	// Reject isolated profile overlapping provider's native dir.
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	_, err := mgr.Register(ctx, account.RegisterRequest{
 		AccountID:  "bad-native-clash",
 		Provider:   account.ProviderCodex,
@@ -350,7 +353,7 @@ func TestRegisterIsolatedDirFailureRollsBackAndAllowsRetry(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected dir %s: %v", sub, err)
 		}
-		if fi.Mode().Perm() != 0o700 {
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
 			t.Fatalf("dir %s perm = %o, want 0700", sub, fi.Mode().Perm())
 		}
 	}
@@ -370,8 +373,8 @@ func TestRegisterIsolatedDirFailureRollsBackAndAllowsRetry(t *testing.T) {
 		t.Fatalf("newly created dupDir must be removed on commit failure, err=%v", err)
 	}
 
-	// Case 3: read-only HomeRoot refuses mkdir (non-root) without persisting row.
-	if os.Geteuid() != 0 {
+	// Case 3: read-only HomeRoot refuses mkdir (non-root POSIX) without persisting row.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		roRoot := filepath.Join(t.TempDir(), "ro-root")
 		if err := os.MkdirAll(roRoot, 0o700); err != nil {
 			t.Fatalf("mkdir roRoot: %v", err)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -163,9 +164,17 @@ func buildDSN(absPath string, isMemory bool, busy time.Duration) string {
 	if isMemory {
 		return "file::memory:?" + q.Encode()
 	}
+	return sqliteFileURI(absPath, q)
+}
+
+func sqliteFileURI(absPath string, q url.Values) string {
+	uriPath := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
 	u := url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
+		Path:     uriPath,
 		RawQuery: q.Encode(),
 	}
 	return u.String()

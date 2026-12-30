@@ -1,8 +1,11 @@
-//go:build !darwin && !linux && !freebsd && !openbsd && !netbsd
+//go:build !darwin && !linux && !freebsd && !openbsd && !netbsd && !windows
 
 package account
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
 const isolatedDirPerm = 0o700
 
@@ -18,4 +21,8 @@ func ensureDirNoFollowTracked(dir string) (bool, error) {
 
 func verifyDirNoFollow(dir string) error {
 	return fmt.Errorf("%w: O_NOFOLLOW directory enforcement unavailable for %q", ErrUnsupportedCapability, dir)
+}
+
+func isReparsePath(_ string, fi os.FileInfo) (bool, error) {
+	return fi.Mode()&os.ModeSymlink != 0, nil
 }

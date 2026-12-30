@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -121,7 +122,7 @@ func TestIsolatedCreates0700AndRefusesSymlinks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("lstat %s: %v", dir, err)
 		}
-		if fi.Mode().Perm() != 0o700 {
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
 			t.Fatalf("dir %s perm = %#o, want 0o700", dir, fi.Mode().Perm())
 		}
 	}
@@ -129,7 +130,7 @@ func TestIsolatedCreates0700AndRefusesSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lstat homeRoot: %v", err)
 	}
-	if rootFI.Mode().Perm() != 0o755 {
+	if runtime.GOOS != "windows" && rootFI.Mode().Perm() != 0o755 {
 		t.Fatalf("pre-existing HomeRoot perm mutated to %#o, want 0o755", rootFI.Mode().Perm())
 	}
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	gosync "sync"
 	"sync/atomic"
@@ -153,14 +154,16 @@ func TestSyncPermissionsIdempotenceUpdateAndConflicts(t *testing.T) {
 		t.Fatalf("Sync #1 counts = %+v", res1)
 	}
 	destCfg := filepath.Join(res1.DestRoot, "antigravity-cli/settings.json")
-	if fi, err := os.Stat(res1.DestRoot); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("destRoot perm = %v (err=%v), want 0700", fi.Mode().Perm(), err)
-	}
-	if fi, err := os.Stat(filepath.Dir(destCfg)); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("dest subdir perm = %v (err=%v), want 0700", fi.Mode().Perm(), err)
-	}
-	if fi, err := os.Stat(destCfg); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("dest file perm = %v (err=%v), want 0600", fi.Mode().Perm(), err)
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(res1.DestRoot); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("destRoot perm = %v (err=%v), want 0700", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Stat(filepath.Dir(destCfg)); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("dest subdir perm = %v (err=%v), want 0700", fi.Mode().Perm(), err)
+		}
+		if fi, err := os.Stat(destCfg); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("dest file perm = %v (err=%v), want 0600", fi.Mode().Perm(), err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(res1.DestRoot, "oauth_creds.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("secret file leaked into dest!")
@@ -574,11 +577,13 @@ func TestSyncConcurrentSerializationAndLockLocation(t *testing.T) {
 	// and never pollutes <homeRoot>/engines/<provider>/<accountID>/.
 	runDir := filepath.Join(homeRoot, "run")
 	lockPath := filepath.Join(runDir, "sync-codex-acct-serial.lock")
-	if info, err := os.Stat(runDir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("runDir perm = %v (err=%v), want 0700", info, err)
-	}
-	if info, err := os.Stat(lockPath); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("lockPath perm = %v (err=%v), want 0600", info, err)
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(runDir); err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("runDir perm = %v (err=%v), want 0700", info, err)
+		}
+		if info, err := os.Stat(lockPath); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("lockPath perm = %v (err=%v), want 0600", info, err)
+		}
 	}
 	destRoot := filepath.Join(homeRoot, "engines", string(account.ProviderCodex), "acct-serial")
 	entries, err := os.ReadDir(destRoot)
