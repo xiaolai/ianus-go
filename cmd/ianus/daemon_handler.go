@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -188,6 +189,9 @@ func (h *runtimeIPCHandler) RunTurn(ctx context.Context, req ipc.RunTurnRequest)
 				return ipc.RunTurnResult{}, err
 			}
 			workDir = wd
+		}
+		if !filepath.IsAbs(workDir) {
+			return ipc.RunTurnResult{}, fmt.Errorf("%w: cwd must be absolute: %q", ipc.ErrInvalidParams, workDir)
 		}
 		if err := h.ensureAccount(ctx, acctID, p, isoMode); err != nil {
 			return ipc.RunTurnResult{}, err

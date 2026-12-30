@@ -225,14 +225,14 @@ func (s *Server) serveConn(ctx context.Context, conn *net.UnixConn) {
 			s.handleSubscribe(ctx, conn, &writeMu, req)
 			return
 		}
-		resp := s.dispatchUnary(ctx, req)
+		resp := s.dispatchUnary(ctx, conn, req)
 		if err := send(resp); err != nil {
 			return
 		}
 	}
 }
 
-func (s *Server) dispatchUnary(ctx context.Context, req Request) Response {
+func (s *Server) dispatchUnary(ctx context.Context, conn *net.UnixConn, req Request) Response {
 	switch req.Method {
 	case MethodPing:
 		res, err := s.handler.Ping(ctx)
@@ -248,7 +248,7 @@ func (s *Server) dispatchUnary(ctx context.Context, req Request) Response {
 		res, err := s.handler.ProbeAccount(ctx, pReq)
 		return marshalResult(req.ID, res, err)
 	case MethodTurnRun:
-		return s.dispatchTurnRun(ctx, req)
+		return s.dispatchTurnRun(ctx, conn, req)
 	case MethodTurnCancel:
 		var cReq CancelTurnRequest
 		if err := unmarshalOptionalParams(req.Params, &cReq); err != nil {
