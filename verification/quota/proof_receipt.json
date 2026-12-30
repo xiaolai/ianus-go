@@ -1,0 +1,88 @@
+{
+  "cases": 1996,
+  "counts": {
+    "active": 531,
+    "cooldown": 45,
+    "freshness": 133,
+    "genbump": 45,
+    "passive": 1101,
+    "timeout": 141
+  },
+  "inputs": {
+    "BUILD.bazel": "a28678ff5f6aa49180503d727cddbdce917b2091852b404fa2be8284741ccf21",
+    "oracle.py": "b56e377a33267d8a9482d79e687e50da5c9dda6069902a089a7c592f6f02ba45",
+    "proofs/Lib.antt": "b510b8cf4edabe0bf22d3006b57470800382f56961590e5572493810c38efc7d",
+    "prove.py": "e3a3d01dbd5bf61f90726d1a493e12a96e74fcc20a18190217e89e64e9dfe49f",
+    "src/main.rt": "da87e7ab2cd7503ed0128ed4ea4661ee983fbcafd271b840081e250a685aeaa5"
+  },
+  "negative_controls": [
+    {
+      "clause": "result.remaining_bp \u2261 rem",
+      "function": "apply_active_probe",
+      "name": "active_error_zeros_remaining",
+      "rejected": true
+    },
+    {
+      "clause": "result.remaining_bp \u2261 (pos 0 -\u2124 pos 1)",
+      "function": "apply_active_probe",
+      "name": "active_unknown_becomes_zero",
+      "rejected": true
+    },
+    {
+      "clause": "result.cooldown_kind \u2261 2",
+      "function": "apply_active_probe",
+      "name": "active_clears_timeout_cooldown",
+      "rejected": true
+    },
+    {
+      "clause": "result.cooldown_kind \u2261 1",
+      "function": "apply_active_probe",
+      "name": "active_clears_429_at_zero",
+      "rejected": true
+    },
+    {
+      "clause": "req_gen < cur_gen",
+      "function": "apply_active_probe",
+      "name": "active_stale_gen_accepted",
+      "rejected": true
+    },
+    {
+      "clause": "result.cooldown_until \u2261 0",
+      "function": "apply_active_probe",
+      "name": "active_new_gen_leaks_cooldown",
+      "rejected": true
+    },
+    {
+      "clause": "result.remaining_bp \u2261 rem",
+      "function": "apply_passive_signal",
+      "name": "passive_429_clobbers_remaining",
+      "rejected": true
+    },
+    {
+      "clause": "cdu \u2264 result.cooldown_until",
+      "function": "apply_passive_signal",
+      "name": "passive_429_non_monotonic_until",
+      "rejected": true
+    },
+    {
+      "clause": "result.has_snapshot \u2261 0",
+      "function": "apply_generation_bump",
+      "name": "gen_bump_leaks_snapshot",
+      "rejected": true
+    },
+    {
+      "clause": "result.stale \u2261 1",
+      "function": "evaluate_freshness",
+      "name": "freshness_skips_ttl_expiry",
+      "rejected": true
+    }
+  ],
+  "oracle_passed": true,
+  "postconditions": 84,
+  "proof_escapes": 0,
+  "prover_available": true,
+  "rattle_sha": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "result": "PROVED",
+  "total_functions": 6,
+  "vectors_sha256": "063eca52fb9ee734128c271d5091c1505e856f414f797a96fb0f7fc16d19e918"
+}

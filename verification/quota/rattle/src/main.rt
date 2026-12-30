@@ -1,0 +1,452 @@
+#[derive(Copy, Clone)]
+pub struct QuotaDecision {
+    pub applied: u64,
+    pub has_snapshot: u64,
+    pub generation: u64,
+    pub observed_at: u64,
+    pub stale: u64,
+    pub window_status: u64,
+    pub remaining_bp: i64,
+    pub cooldown_until: u64,
+    pub cooldown_kind: u64,
+}
+
+#[total]
+pub fn apply_active_probe(
+    hs: u64,
+    cur_gen: u64,
+    obs: u64,
+    st: u64,
+    ws: u64,
+    rem: i64,
+    cdu: u64,
+    cdk: u64,
+    req_gen: u64,
+    p_obs: u64,
+    ok: u64,
+    has_val: u64,
+    p_rem: i64,
+    low_bp: i64,
+) -> QuotaDecision
+    ensures { result.applied ≤ 1 }
+    ensures { result.has_snapshot ≤ 1 }
+    ensures { 1 ≤ result.generation }
+    ensures { result.stale ≤ 1 }
+    ensures { result.window_status ≤ 3 }
+    ensures { (pos 0 -ℤ pos 1) ≤ℤ result.remaining_bp }
+    ensures { result.remaining_bp ≤ℤ pos 10000 }
+    ensures { result.cooldown_kind ≤ 2 }
+    ensures { result.has_snapshot ≡ 0 → (result.observed_at ≡ 0) × (result.stale ≡ 0) × (result.window_status ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) }
+    ensures { result.window_status ≡ 0 → result.remaining_bp ≡ (pos 0 -ℤ pos 1) }
+    ensures { result.window_status ≡ 3 → result.remaining_bp ≡ pos 0 }
+    ensures { result.cooldown_kind ≡ 0 → result.cooldown_until ≡ 0 }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen < cur_gen) × (ok ≤ 1) × (has_val ≤ 1) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 0) × (result.generation ≡ cur_gen) × (result.has_snapshot ≡ hs) × (result.observed_at ≡ obs) × (result.stale ≡ st) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (cur_gen < req_gen) × (ok ≡ 0) × (has_val ≤ 1) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 1) × (result.generation ≡ req_gen) × (result.has_snapshot ≡ 0) × (result.cooldown_until ≡ 0) × (result.cooldown_kind ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) }
+    ensures { (hs ≡ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (p_obs < obs) × (ok ≤ 1) × (has_val ≤ 1) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 0) × (result.observed_at ≡ obs) × (result.stale ≡ st) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) }
+    ensures { (hs ≡ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (obs ≤ p_obs) × (ok ≡ 0) × (has_val ≤ 1) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 1) × (result.has_snapshot ≡ 1) × (result.observed_at ≡ obs) × (result.stale ≡ 1) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (obs ≤ p_obs) × (ok ≡ 1) × (has_val ≡ 0) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 1) × (result.has_snapshot ≡ 1) × (result.observed_at ≡ p_obs) × (result.stale ≡ 0) × (result.window_status ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≡ 2) × (1 ≤ cdu) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (obs ≤ p_obs) × (ok ≡ 1) × (has_val ≤ 1) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) → (result.cooldown_kind ≡ 2) × (result.cooldown_until ≡ cdu) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≡ 1) × (1 ≤ cdu) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (obs ≤ p_obs) × (ok ≡ 1) × (has_val ≡ 1) × (p_rem ≡ pos 0) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) → (result.window_status ≡ 3) × (result.remaining_bp ≡ pos 0) × (result.cooldown_kind ≡ 1) × (result.cooldown_until ≡ cdu) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≡ 1) × (1 ≤ cdu) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (obs ≤ p_obs) × (ok ≡ 1) × (has_val ≡ 1) × (pos 1 ≤ℤ p_rem) × (p_rem ≤ℤ pos 10000) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) → (result.applied ≡ 1) × (result.cooldown_kind ≡ 0) × (result.cooldown_until ≡ 0) × (result.stale ≡ 0) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (cur_gen ≤ req_gen) × (ok ≡ 1) × (has_val ≡ 1) × (pos 1 ≤ℤ p_rem) × (p_rem ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) × ((req_gen ≡ cur_gen) → (obs ≤ p_obs)) → (result.window_status ≡ 2) × (result.remaining_bp ≡ p_rem) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (cur_gen ≤ req_gen) × (ok ≡ 1) × (has_val ≡ 1) × (pos 0 ≤ℤ low_bp) × (low_bp <ℤ p_rem) × (p_rem ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) × ((req_gen ≡ cur_gen) → (obs ≤ p_obs)) → (result.window_status ≡ 1) × (result.remaining_bp ≡ p_rem) }
+{
+    let bad_hs = (hs > 1) | (cur_gen == 0) | (st > 1) | (ws > 3) | (cdk > 2) | (rem < -1) | (rem > 10000);
+    let bad_empty = (hs == 0) & ((obs != 0) | (st != 0) | (ws != 0) | (rem != -1));
+    let bad_ws = ((ws == 0) & (rem != -1)) | ((ws == 3) & (rem != 0)) | ((ws != 0) & (rem < 0)) | ((ws != 0) & (ws != 3) & (rem == 0));
+    let bad_cd = ((cdk == 0) & (cdu != 0)) | ((cdk != 0) & (cdu == 0));
+    if bad_hs | bad_empty | bad_ws | bad_cd {
+        let safe_gen = if cur_gen == 0 { 1 } else { cur_gen };
+        QuotaDecision { applied: 0, has_snapshot: 0, generation: safe_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: 0, cooldown_kind: 0 }
+    } else if (ok > 1) | (has_val > 1) | (low_bp < 0) | (low_bp > 10000) {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else if req_gen < cur_gen {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else if (req_gen == cur_gen) & (hs == 1) & (p_obs < obs) {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else {
+        let new_gen = req_gen > cur_gen;
+        let b_hs = if new_gen { 0 } else { hs };
+        let b_gen = if new_gen { req_gen } else { cur_gen };
+        let b_obs = if new_gen { 0 } else { obs };
+        let b_ws = if new_gen { 0 } else { ws };
+        let b_rem = if new_gen { -1 } else { rem };
+        let b_cdu = if new_gen { 0 } else { cdu };
+        let b_cdk = if new_gen { 0 } else { cdk };
+        if ok == 0 {
+            if b_hs == 1 {
+                QuotaDecision { applied: 1, has_snapshot: 1, generation: b_gen, observed_at: b_obs, stale: 1, window_status: b_ws, remaining_bp: b_rem, cooldown_until: b_cdu, cooldown_kind: b_cdk }
+            } else {
+                QuotaDecision { applied: 1, has_snapshot: 0, generation: b_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: b_cdu, cooldown_kind: b_cdk }
+            }
+        } else if has_val == 0 {
+            QuotaDecision { applied: 1, has_snapshot: 1, generation: b_gen, observed_at: p_obs, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: b_cdu, cooldown_kind: b_cdk }
+        } else if (p_rem < 0) | (p_rem > 10000) {
+            QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+        } else {
+            let n_ws = if p_rem == 0 { 3 } else if p_rem <= low_bp { 2 } else { 1 };
+            let clear_cd = (b_cdk == 1) & (p_rem > 0);
+            let n_cdu = if clear_cd { 0 } else { b_cdu };
+            let n_cdk = if clear_cd { 0 } else { b_cdk };
+            QuotaDecision { applied: 1, has_snapshot: 1, generation: b_gen, observed_at: p_obs, stale: 0, window_status: n_ws, remaining_bp: p_rem, cooldown_until: n_cdu, cooldown_kind: n_cdk }
+        }
+    }
+}
+
+#[total]
+pub fn apply_passive_signal(
+    hs: u64,
+    cur_gen: u64,
+    obs: u64,
+    st: u64,
+    ws: u64,
+    rem: i64,
+    cdu: u64,
+    cdk: u64,
+    req_gen: u64,
+    p_obs: u64,
+    has_sig: u64,
+    has_val: u64,
+    p_rem: i64,
+    low_bp: i64,
+    hit_429: u64,
+    p_cdu: u64,
+) -> QuotaDecision
+    ensures { result.applied ≤ 1 }
+    ensures { result.has_snapshot ≤ 1 }
+    ensures { 1 ≤ result.generation }
+    ensures { result.stale ≤ 1 }
+    ensures { result.window_status ≤ 3 }
+    ensures { (pos 0 -ℤ pos 1) ≤ℤ result.remaining_bp }
+    ensures { result.remaining_bp ≤ℤ pos 10000 }
+    ensures { result.cooldown_kind ≤ 2 }
+    ensures { result.has_snapshot ≡ 0 → (result.observed_at ≡ 0) × (result.stale ≡ 0) × (result.window_status ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) }
+    ensures { result.window_status ≡ 0 → result.remaining_bp ≡ (pos 0 -ℤ pos 1) }
+    ensures { result.window_status ≡ 3 → result.remaining_bp ≡ pos 0 }
+    ensures { result.cooldown_kind ≡ 0 → result.cooldown_until ≡ 0 }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen < cur_gen) × (has_sig ≤ 1) × (has_val ≤ 1) × (hit_429 ≤ 1) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 0) × (result.generation ≡ cur_gen) × (result.has_snapshot ≡ hs) × (result.observed_at ≡ obs) × (result.stale ≡ st) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≡ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (p_obs < obs) × (has_sig ≤ 1) × (has_val ≤ 1) × (hit_429 ≤ 1) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 0) × (result.observed_at ≡ obs) × (result.stale ≡ st) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (has_sig ≡ 0) × (has_val ≤ 1) × (hit_429 ≡ 0) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 0) × (result.has_snapshot ≡ hs) × (result.observed_at ≡ obs) × (result.stale ≡ st) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (obs ≤ p_obs) × (has_sig ≤ 1) × (has_val ≡ 0) × (hit_429 ≡ 1) × (1 ≤ p_cdu) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 1) × (result.has_snapshot ≡ hs) × (result.observed_at ≡ obs) × (result.stale ≡ st) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) × (result.cooldown_kind ≡ 1) × (cdu ≤ result.cooldown_until) × (p_cdu ≤ result.cooldown_until) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (cur_gen ≤ req_gen) × (has_sig ≡ 1) × (has_val ≡ 0) × (hit_429 ≡ 0) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) × ((req_gen ≡ cur_gen) → (obs ≤ p_obs)) → (result.applied ≡ 1) × (result.has_snapshot ≡ 1) × (result.observed_at ≡ p_obs) × (result.stale ≡ 0) × (result.window_status ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (cur_gen ≤ req_gen) × (has_sig ≡ 1) × (has_val ≡ 1) × (hit_429 ≡ 1) × (1 ≤ p_cdu) × (pos 0 ≤ℤ p_rem) × (p_rem ≤ℤ pos 10000) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) × ((req_gen ≡ cur_gen) → (obs ≤ p_obs)) → (result.applied ≡ 1) × (result.has_snapshot ≡ 1) × (result.remaining_bp ≡ p_rem) × (result.cooldown_kind ≡ 1) × (p_cdu ≤ result.cooldown_until) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≡ 1) × (1 ≤ cdu) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (obs ≤ p_obs) × (has_sig ≡ 1) × (has_val ≡ 1) × (hit_429 ≡ 0) × (pos 1 ≤ℤ p_rem) × (p_rem ≤ℤ pos 10000) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) → (result.applied ≡ 1) × (result.cooldown_kind ≡ 0) × (result.cooldown_until ≡ 0) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≡ 2) × (1 ≤ cdu) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (obs ≤ p_obs) × (has_sig ≡ 1) × (has_val ≤ 1) × (hit_429 ≡ 0) × (pos 0 ≤ℤ low_bp) × (low_bp ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) → (result.cooldown_kind ≡ 2) × (result.cooldown_until ≡ cdu) }
+{
+    let bad_hs = (hs > 1) | (cur_gen == 0) | (st > 1) | (ws > 3) | (cdk > 2) | (rem < -1) | (rem > 10000);
+    let bad_empty = (hs == 0) & ((obs != 0) | (st != 0) | (ws != 0) | (rem != -1));
+    let bad_ws = ((ws == 0) & (rem != -1)) | ((ws == 3) & (rem != 0)) | ((ws != 0) & (rem < 0)) | ((ws != 0) & (ws != 3) & (rem == 0));
+    let bad_cd = ((cdk == 0) & (cdu != 0)) | ((cdk != 0) & (cdu == 0));
+    if bad_hs | bad_empty | bad_ws | bad_cd {
+        let safe_gen = if cur_gen == 0 { 1 } else { cur_gen };
+        QuotaDecision { applied: 0, has_snapshot: 0, generation: safe_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: 0, cooldown_kind: 0 }
+    } else if (has_sig > 1) | (has_val > 1) | (hit_429 > 1) | (low_bp < 0) | (low_bp > 10000) {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else if (hit_429 == 1) & (p_cdu == 0) {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else if (has_sig == 1) & (has_val == 1) & ((p_rem < 0) | (p_rem > 10000)) {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else if req_gen < cur_gen {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else if (req_gen == cur_gen) & (hs == 1) & (p_obs < obs) {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else {
+        let new_gen = req_gen > cur_gen;
+        let b_hs = if new_gen { 0 } else { hs };
+        let b_gen = if new_gen { req_gen } else { cur_gen };
+        let b_obs = if new_gen { 0 } else { obs };
+        let b_st = if new_gen { 0 } else { st };
+        let b_ws = if new_gen { 0 } else { ws };
+        let b_rem = if new_gen { -1 } else { rem };
+        let b_cdu = if new_gen { 0 } else { cdu };
+        let b_cdk = if new_gen { 0 } else { cdk };
+        if (has_sig == 0) & (hit_429 == 0) {
+            let did = if new_gen { 1 } else { 0 };
+            QuotaDecision { applied: did, has_snapshot: b_hs, generation: b_gen, observed_at: b_obs, stale: b_st, window_status: b_ws, remaining_bp: b_rem, cooldown_until: b_cdu, cooldown_kind: b_cdk }
+        } else if (has_sig == 1) & (has_val == 1) {
+            let n_ws = if p_rem == 0 { 3 } else if p_rem <= low_bp { 2 } else { 1 };
+            if hit_429 == 1 {
+                let n_cdu = if b_cdu >= p_cdu { b_cdu } else { p_cdu };
+                QuotaDecision { applied: 1, has_snapshot: 1, generation: b_gen, observed_at: p_obs, stale: 0, window_status: n_ws, remaining_bp: p_rem, cooldown_until: n_cdu, cooldown_kind: 1 }
+            } else {
+                let clear_cd = (b_cdk == 1) & (p_rem > 0);
+                let n_cdu = if clear_cd { 0 } else { b_cdu };
+                let n_cdk = if clear_cd { 0 } else { b_cdk };
+                QuotaDecision { applied: 1, has_snapshot: 1, generation: b_gen, observed_at: p_obs, stale: 0, window_status: n_ws, remaining_bp: p_rem, cooldown_until: n_cdu, cooldown_kind: n_cdk }
+            }
+        } else if hit_429 == 1 {
+            let n_cdu = if b_cdu >= p_cdu { b_cdu } else { p_cdu };
+            QuotaDecision { applied: 1, has_snapshot: b_hs, generation: b_gen, observed_at: b_obs, stale: b_st, window_status: b_ws, remaining_bp: b_rem, cooldown_until: n_cdu, cooldown_kind: 1 }
+        } else {
+            QuotaDecision { applied: 1, has_snapshot: 1, generation: b_gen, observed_at: p_obs, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: b_cdu, cooldown_kind: b_cdk }
+        }
+    }
+}
+
+#[total]
+pub fn apply_timeout_cooldown(
+    hs: u64,
+    cur_gen: u64,
+    obs: u64,
+    st: u64,
+    ws: u64,
+    rem: i64,
+    cdu: u64,
+    cdk: u64,
+    req_gen: u64,
+    p_cdu: u64,
+) -> QuotaDecision
+    ensures { result.applied ≤ 1 }
+    ensures { result.has_snapshot ≤ 1 }
+    ensures { 1 ≤ result.generation }
+    ensures { result.stale ≤ 1 }
+    ensures { result.window_status ≤ 3 }
+    ensures { (pos 0 -ℤ pos 1) ≤ℤ result.remaining_bp }
+    ensures { result.remaining_bp ≤ℤ pos 10000 }
+    ensures { result.cooldown_kind ≤ 2 }
+    ensures { result.has_snapshot ≡ 0 → (result.observed_at ≡ 0) × (result.stale ≡ 0) × (result.window_status ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) }
+    ensures { result.window_status ≡ 0 → result.remaining_bp ≡ (pos 0 -ℤ pos 1) }
+    ensures { result.window_status ≡ 3 → result.remaining_bp ≡ pos 0 }
+    ensures { result.cooldown_kind ≡ 0 → result.cooldown_until ≡ 0 }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen < cur_gen) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 0) × (result.generation ≡ cur_gen) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (req_gen ≡ cur_gen) × (1 ≤ p_cdu) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 1) × (result.has_snapshot ≡ hs) × (result.observed_at ≡ obs) × (result.stale ≡ st) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) × (result.cooldown_kind ≡ 2) × (cdu ≤ result.cooldown_until) × (p_cdu ≤ result.cooldown_until) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (cur_gen < req_gen) × (1 ≤ p_cdu) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 1) × (result.generation ≡ req_gen) × (result.has_snapshot ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) × (result.cooldown_kind ≡ 2) × (result.cooldown_until ≡ p_cdu) }
+{
+    let bad_hs = (hs > 1) | (cur_gen == 0) | (st > 1) | (ws > 3) | (cdk > 2) | (rem < -1) | (rem > 10000);
+    let bad_empty = (hs == 0) & ((obs != 0) | (st != 0) | (ws != 0) | (rem != -1));
+    let bad_ws = ((ws == 0) & (rem != -1)) | ((ws == 3) & (rem != 0)) | ((ws != 0) & (rem < 0)) | ((ws != 0) & (ws != 3) & (rem == 0));
+    let bad_cd = ((cdk == 0) & (cdu != 0)) | ((cdk != 0) & (cdu == 0));
+    if bad_hs | bad_empty | bad_ws | bad_cd {
+        let safe_gen = if cur_gen == 0 { 1 } else { cur_gen };
+        QuotaDecision { applied: 0, has_snapshot: 0, generation: safe_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: 0, cooldown_kind: 0 }
+    } else if (p_cdu == 0) | (req_gen < cur_gen) {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else if req_gen > cur_gen {
+        QuotaDecision { applied: 1, has_snapshot: 0, generation: req_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: p_cdu, cooldown_kind: 2 }
+    } else {
+        let n_cdu = if cdu >= p_cdu { cdu } else { p_cdu };
+        QuotaDecision { applied: 1, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: n_cdu, cooldown_kind: 2 }
+    }
+}
+
+#[total]
+pub fn apply_generation_bump(
+    hs: u64,
+    cur_gen: u64,
+    obs: u64,
+    st: u64,
+    ws: u64,
+    rem: i64,
+    cdu: u64,
+    cdk: u64,
+    new_gen: u64,
+) -> QuotaDecision
+    ensures { result.applied ≤ 1 }
+    ensures { result.has_snapshot ≤ 1 }
+    ensures { 1 ≤ result.generation }
+    ensures { result.stale ≤ 1 }
+    ensures { result.window_status ≤ 3 }
+    ensures { (pos 0 -ℤ pos 1) ≤ℤ result.remaining_bp }
+    ensures { result.remaining_bp ≤ℤ pos 10000 }
+    ensures { result.cooldown_kind ≤ 2 }
+    ensures { result.has_snapshot ≡ 0 → (result.observed_at ≡ 0) × (result.stale ≡ 0) × (result.window_status ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) }
+    ensures { result.cooldown_kind ≡ 0 → result.cooldown_until ≡ 0 }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (new_gen ≤ cur_gen) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 0) × (result.generation ≡ cur_gen) × (result.has_snapshot ≡ hs) × (result.remaining_bp ≡ rem) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (cur_gen < new_gen) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 1) × (result.generation ≡ new_gen) × (result.has_snapshot ≡ 0) × (result.observed_at ≡ 0) × (result.stale ≡ 0) × (result.window_status ≡ 0) × (result.remaining_bp ≡ (pos 0 -ℤ pos 1)) × (result.cooldown_until ≡ 0) × (result.cooldown_kind ≡ 0) }
+{
+    let bad_hs = (hs > 1) | (cur_gen == 0) | (st > 1) | (ws > 3) | (cdk > 2) | (rem < -1) | (rem > 10000);
+    let bad_empty = (hs == 0) & ((obs != 0) | (st != 0) | (ws != 0) | (rem != -1));
+    let bad_ws = ((ws == 0) & (rem != -1)) | ((ws == 3) & (rem != 0)) | ((ws != 0) & (rem < 0)) | ((ws != 0) & (ws != 3) & (rem == 0));
+    let bad_cd = ((cdk == 0) & (cdu != 0)) | ((cdk != 0) & (cdu == 0));
+    if bad_hs | bad_empty | bad_ws | bad_cd {
+        let safe_gen = if cur_gen == 0 { 1 } else { cur_gen };
+        QuotaDecision { applied: 0, has_snapshot: 0, generation: safe_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: 0, cooldown_kind: 0 }
+    } else if new_gen <= cur_gen {
+        QuotaDecision { applied: 0, has_snapshot: hs, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+    } else {
+        QuotaDecision { applied: 1, has_snapshot: 0, generation: new_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: 0, cooldown_kind: 0 }
+    }
+}
+
+#[total]
+pub fn evaluate_freshness(
+    hs: u64,
+    cur_gen: u64,
+    obs: u64,
+    st: u64,
+    ws: u64,
+    rem: i64,
+    cdu: u64,
+    cdk: u64,
+    now_ts: u64,
+    ttl_sec: u64,
+) -> QuotaDecision
+    ensures { result.applied ≤ 1 }
+    ensures { result.has_snapshot ≤ 1 }
+    ensures { 1 ≤ result.generation }
+    ensures { result.stale ≤ 1 }
+    ensures { result.window_status ≤ 3 }
+    ensures { (pos 0 -ℤ pos 1) ≤ℤ result.remaining_bp }
+    ensures { result.remaining_bp ≤ℤ pos 10000 }
+    ensures { result.cooldown_kind ≤ 2 }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.generation ≡ cur_gen) × (result.has_snapshot ≡ hs) × (result.observed_at ≡ obs) × (result.window_status ≡ ws) × (result.remaining_bp ≡ rem) × (result.cooldown_until ≡ cdu) × (result.cooldown_kind ≡ cdk) }
+    ensures { (hs ≡ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (obs ≤ now_ts) × (ttl_sec < (now_ts - obs)) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → result.stale ≡ 1 }
+    ensures { (hs ≡ 1) × (1 ≤ cur_gen) × (st ≡ 0) × (ws ≤ 3) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (obs ≤ now_ts) × ((now_ts - obs) ≤ ttl_sec) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((cdk ≡ 0) → (cdu ≡ 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) × ((1 ≤ cdk) → (1 ≤ cdu)) → (result.applied ≡ 0) × (result.stale ≡ 0) }
+{
+    let bad_hs = (hs > 1) | (cur_gen == 0) | (st > 1) | (ws > 3) | (cdk > 2) | (rem < -1) | (rem > 10000);
+    let bad_empty = (hs == 0) & ((obs != 0) | (st != 0) | (ws != 0) | (rem != -1));
+    let bad_ws = ((ws == 0) & (rem != -1)) | ((ws == 3) & (rem != 0)) | ((ws != 0) & (rem < 0)) | ((ws != 0) & (ws != 3) & (rem == 0));
+    let bad_cd = ((cdk == 0) & (cdu != 0)) | ((cdk != 0) & (cdu == 0));
+    if bad_hs | bad_empty | bad_ws | bad_cd {
+        let safe_gen = if cur_gen == 0 { 1 } else { cur_gen };
+        QuotaDecision { applied: 0, has_snapshot: 0, generation: safe_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: 0, cooldown_kind: 0 }
+    } else if hs == 1 {
+        if now_ts >= obs {
+            if (now_ts - obs) > ttl_sec {
+                if st == 0 {
+                    QuotaDecision { applied: 1, has_snapshot: 1, generation: cur_gen, observed_at: obs, stale: 1, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+                } else {
+                    QuotaDecision { applied: 0, has_snapshot: 1, generation: cur_gen, observed_at: obs, stale: 1, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+                }
+            } else {
+                QuotaDecision { applied: 0, has_snapshot: 1, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+            }
+        } else {
+            QuotaDecision { applied: 0, has_snapshot: 1, generation: cur_gen, observed_at: obs, stale: st, window_status: ws, remaining_bp: rem, cooldown_until: cdu, cooldown_kind: cdk }
+        }
+    } else {
+        QuotaDecision { applied: 0, has_snapshot: 0, generation: cur_gen, observed_at: 0, stale: 0, window_status: 0, remaining_bp: -1, cooldown_until: cdu, cooldown_kind: cdk }
+    }
+}
+
+#[total]
+pub fn is_cooldown_active(
+    hs: u64,
+    cur_gen: u64,
+    obs: u64,
+    st: u64,
+    ws: u64,
+    rem: i64,
+    cdu: u64,
+    cdk: u64,
+    now_ts: u64,
+) -> u64
+    ensures { result ≤ 1 }
+    ensures { cdk ≡ 0 → result ≡ 0 }
+    ensures { cdu ≤ now_ts → result ≡ 0 }
+    ensures { (hs ≤ 1) × (1 ≤ cur_gen) × (st ≤ 1) × (ws ≤ 3) × (1 ≤ cdk) × (cdk ≤ 2) × ((pos 0 -ℤ pos 1) ≤ℤ rem) × (rem ≤ℤ pos 10000) × (1 ≤ cdu) × (now_ts < cdu) × ((hs ≡ 0) → (obs ≡ 0) × (st ≡ 0) × (ws ≡ 0) × (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 0) → (rem ≡ (pos 0 -ℤ pos 1))) × ((ws ≡ 3) → (rem ≡ pos 0)) × ((1 ≤ ws) → (pos 0 ≤ℤ rem)) × ((1 ≤ ws) × (ws ≤ 2) → (pos 1 ≤ℤ rem)) → result ≡ 1 }
+{
+    let bad_hs = (hs > 1) | (cur_gen == 0) | (st > 1) | (ws > 3) | (cdk > 2) | (rem < -1) | (rem > 10000);
+    let bad_empty = (hs == 0) & ((obs != 0) | (st != 0) | (ws != 0) | (rem != -1));
+    let bad_ws = ((ws == 0) & (rem != -1)) | ((ws == 3) & (rem != 0)) | ((ws != 0) & (rem < 0)) | ((ws != 0) & (ws != 3) & (rem == 0));
+    let bad_cd = ((cdk == 0) & (cdu != 0)) | ((cdk != 0) & (cdu == 0));
+    if bad_hs | bad_empty | bad_ws | bad_cd {
+        0
+    } else if (cdk != 0) & (cdu > now_ts) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unconfined]
+fn main() {
+    loop {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).unwrap() == 0 { break; }
+        let mut fields = line.split_whitespace();
+        let tag = match fields.next() {
+            Some(t) => t,
+            None => continue,
+        };
+        if tag == "active" {
+            let hs: u64 = fields.next().unwrap().parse().unwrap();
+            let cur_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let obs: u64 = fields.next().unwrap().parse().unwrap();
+            let st: u64 = fields.next().unwrap().parse().unwrap();
+            let ws: u64 = fields.next().unwrap().parse().unwrap();
+            let rem: i64 = fields.next().unwrap().parse().unwrap();
+            let cdu: u64 = fields.next().unwrap().parse().unwrap();
+            let cdk: u64 = fields.next().unwrap().parse().unwrap();
+            let req_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let p_obs: u64 = fields.next().unwrap().parse().unwrap();
+            let ok: u64 = fields.next().unwrap().parse().unwrap();
+            let has_val: u64 = fields.next().unwrap().parse().unwrap();
+            let p_rem: i64 = fields.next().unwrap().parse().unwrap();
+            let low_bp: i64 = fields.next().unwrap().parse().unwrap();
+            let d = apply_active_probe(hs, cur_gen, obs, st, ws, rem, cdu, cdk, req_gen, p_obs, ok, has_val, p_rem, low_bp);
+            println!("active {} {} {} {} {} {} {} {} {}", d.applied, d.has_snapshot, d.generation, d.observed_at, d.stale, d.window_status, d.remaining_bp, d.cooldown_until, d.cooldown_kind);
+        } else if tag == "passive" {
+            let hs: u64 = fields.next().unwrap().parse().unwrap();
+            let cur_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let obs: u64 = fields.next().unwrap().parse().unwrap();
+            let st: u64 = fields.next().unwrap().parse().unwrap();
+            let ws: u64 = fields.next().unwrap().parse().unwrap();
+            let rem: i64 = fields.next().unwrap().parse().unwrap();
+            let cdu: u64 = fields.next().unwrap().parse().unwrap();
+            let cdk: u64 = fields.next().unwrap().parse().unwrap();
+            let req_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let p_obs: u64 = fields.next().unwrap().parse().unwrap();
+            let has_sig: u64 = fields.next().unwrap().parse().unwrap();
+            let has_val: u64 = fields.next().unwrap().parse().unwrap();
+            let p_rem: i64 = fields.next().unwrap().parse().unwrap();
+            let low_bp: i64 = fields.next().unwrap().parse().unwrap();
+            let hit_429: u64 = fields.next().unwrap().parse().unwrap();
+            let p_cdu: u64 = fields.next().unwrap().parse().unwrap();
+            let d = apply_passive_signal(hs, cur_gen, obs, st, ws, rem, cdu, cdk, req_gen, p_obs, has_sig, has_val, p_rem, low_bp, hit_429, p_cdu);
+            println!("passive {} {} {} {} {} {} {} {} {}", d.applied, d.has_snapshot, d.generation, d.observed_at, d.stale, d.window_status, d.remaining_bp, d.cooldown_until, d.cooldown_kind);
+        } else if tag == "timeout" {
+            let hs: u64 = fields.next().unwrap().parse().unwrap();
+            let cur_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let obs: u64 = fields.next().unwrap().parse().unwrap();
+            let st: u64 = fields.next().unwrap().parse().unwrap();
+            let ws: u64 = fields.next().unwrap().parse().unwrap();
+            let rem: i64 = fields.next().unwrap().parse().unwrap();
+            let cdu: u64 = fields.next().unwrap().parse().unwrap();
+            let cdk: u64 = fields.next().unwrap().parse().unwrap();
+            let req_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let p_cdu: u64 = fields.next().unwrap().parse().unwrap();
+            let d = apply_timeout_cooldown(hs, cur_gen, obs, st, ws, rem, cdu, cdk, req_gen, p_cdu);
+            println!("timeout {} {} {} {} {} {} {} {} {}", d.applied, d.has_snapshot, d.generation, d.observed_at, d.stale, d.window_status, d.remaining_bp, d.cooldown_until, d.cooldown_kind);
+        } else if tag == "genbump" {
+            let hs: u64 = fields.next().unwrap().parse().unwrap();
+            let cur_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let obs: u64 = fields.next().unwrap().parse().unwrap();
+            let st: u64 = fields.next().unwrap().parse().unwrap();
+            let ws: u64 = fields.next().unwrap().parse().unwrap();
+            let rem: i64 = fields.next().unwrap().parse().unwrap();
+            let cdu: u64 = fields.next().unwrap().parse().unwrap();
+            let cdk: u64 = fields.next().unwrap().parse().unwrap();
+            let new_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let d = apply_generation_bump(hs, cur_gen, obs, st, ws, rem, cdu, cdk, new_gen);
+            println!("genbump {} {} {} {} {} {} {} {} {}", d.applied, d.has_snapshot, d.generation, d.observed_at, d.stale, d.window_status, d.remaining_bp, d.cooldown_until, d.cooldown_kind);
+        } else if tag == "freshness" {
+            let hs: u64 = fields.next().unwrap().parse().unwrap();
+            let cur_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let obs: u64 = fields.next().unwrap().parse().unwrap();
+            let st: u64 = fields.next().unwrap().parse().unwrap();
+            let ws: u64 = fields.next().unwrap().parse().unwrap();
+            let rem: i64 = fields.next().unwrap().parse().unwrap();
+            let cdu: u64 = fields.next().unwrap().parse().unwrap();
+            let cdk: u64 = fields.next().unwrap().parse().unwrap();
+            let now_ts: u64 = fields.next().unwrap().parse().unwrap();
+            let ttl_sec: u64 = fields.next().unwrap().parse().unwrap();
+            let d = evaluate_freshness(hs, cur_gen, obs, st, ws, rem, cdu, cdk, now_ts, ttl_sec);
+            println!("freshness {} {} {} {} {} {} {} {} {}", d.applied, d.has_snapshot, d.generation, d.observed_at, d.stale, d.window_status, d.remaining_bp, d.cooldown_until, d.cooldown_kind);
+        } else if tag == "cooldown" {
+            let hs: u64 = fields.next().unwrap().parse().unwrap();
+            let cur_gen: u64 = fields.next().unwrap().parse().unwrap();
+            let obs: u64 = fields.next().unwrap().parse().unwrap();
+            let st: u64 = fields.next().unwrap().parse().unwrap();
+            let ws: u64 = fields.next().unwrap().parse().unwrap();
+            let rem: i64 = fields.next().unwrap().parse().unwrap();
+            let cdu: u64 = fields.next().unwrap().parse().unwrap();
+            let cdk: u64 = fields.next().unwrap().parse().unwrap();
+            let now_ts: u64 = fields.next().unwrap().parse().unwrap();
+            let r = is_cooldown_active(hs, cur_gen, obs, st, ws, rem, cdu, cdk, now_ts);
+            println!("cooldown {}", r);
+        } else {
+            println!("err");
+        }
+    }
+}
