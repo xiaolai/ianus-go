@@ -287,6 +287,9 @@ func TestLiveClaudeLoopbackSSEStreamTurnDenyInterrupt(t *testing.T) {
 	select {
 	case intRes := <-intDone:
 		t.Logf("claude interrupt turn state=%d err=%v", intRes.State, intRes.Err)
+		if intRes.State != state.TurnCancelled {
+			t.Fatalf("claude interrupt turn state = %d, want %d (TurnCancelled)", intRes.State, state.TurnCancelled)
+		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for interrupted claude turn to finish")
 	}

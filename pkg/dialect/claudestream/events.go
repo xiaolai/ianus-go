@@ -97,6 +97,9 @@ func (c *Client) dispatch(env inboundEnvelope, raw json.RawMessage) {
 	case "result":
 		sid, tid := c.sessionAndTurn()
 		status := mapResultStatus(env.Subtype, env.IsError, env.StopReason)
+		if status == "failed" && c.isInterruptRequested() {
+			status = "cancelled"
+		}
 		res := dialect.TurnResult{
 			Status:            status,
 			Summary:           env.Result,

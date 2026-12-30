@@ -330,3 +330,70 @@ func TestNilApprovalHandlerFailsClosed(t *testing.T) {
 		t.Fatal("timed out waiting for fail-closed deny")
 	}
 }
+
+func TestExplicitInterruptMapsErrorResultToCancelled(t *testing.T) {
+	pp := newPipePair()
+	defer pp.closePeer()
+	rec := &sinkRecorder{}
+
+	sc, err := claudestream.New().Attach(context.Background(), pp.client, dialect.Callbacks{
+		Sink: rec,
+	}, dialect.AttachOptions{})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer func() { _ = sc.Close() }()
+
+	turnStarted := make(chan struct{}, 1)
+	go func() {
+		scan := bufio.NewScanner(pp.peerR)
+		for scan.Scan() {
+			var env struct {
+				Type      string `json:"type"`
+				RequestID string `json:"request_id"`
+				Request   struct {
+					Subtype string `json:"subtype"`
+				} `json:"request"`
+			}
+			_ = json.Unmarshal(scan.Bytes(), &env)
+			switch {
+			case env.Type == "user":
+				turnStarted <- struct{}{}
+			case env.Type == "control_request" && env.Request.Subtype == "interrupt":
+				_, _ = fmt.Fprintf(pp.peerW, `{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":{"still_queued":[]}}}`+"\n", env.RequestID)
+				_, _ = io.WriteString(pp.peerW, `{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"stop_sequence"}`+"\n")
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	resCh := make(chan dialect.TurnResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		r, e := sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-int", TurnID: "t-int", Prompt: "long"})
+		resCh <- r
+		errCh <- e
+	}()
+	<-turnStarted
+	if err := sc.CancelTurn(ctx, "s-int", "t-int"); err != nil {
+		t.Fatalf("CancelTurn: %v", err)
+	}
+	res := <-resCh
+	if err := <-errCh; err != nil {
+		t.Fatalf("StartTurn err = %v", err)
+	}
+	if res.Status != "cancelled" {
+		t.Fatalf("Status = %q, want cancelled (res=%+v)", res.Status, res)
+	}
+	var sawCancelled bool
+	for _, env := range rec.snapshot() {
+		if env.Kind == activity.KindTurnCancelled {
+			sawCancelled = true
+		}
+	}
+	if !sawCancelled {
+		t.Fatal("expected activity.KindTurnCancelled event")
+	}
+}

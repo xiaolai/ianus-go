@@ -20,11 +20,12 @@ const (
 )
 
 type pendingTurn struct {
-	sessionID   string
-	turnID      string
-	firstOutput bool
-	done        bool
-	ch          chan dialect.TurnResult
+	sessionID          string
+	turnID             string
+	firstOutput        bool
+	interruptRequested bool
+	done               bool
+	ch                 chan dialect.TurnResult
 }
 
 type controlTask struct {
@@ -187,9 +188,13 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 }
 
 // CancelTurn sends control_request subtype=interrupt and waits for control_response.
-func (c *Client) CancelTurn(ctx context.Context, _, _ string) error {
+func (c *Client) CancelTurn(ctx context.Context, _, turnID string) error {
+	pt := c.markInterruptRequested(turnID)
 	reqID := fmt.Sprintf("req_intr_%d", c.reqSeq.Add(1))
 	_, err := c.sendControlRequest(ctx, reqID, map[string]string{"subtype": "interrupt"})
+	if err != nil && errors.Is(err, dialect.ErrProtocol) {
+		c.clearInterruptRequested(pt)
+	}
 	return err
 }
 
@@ -339,6 +344,33 @@ func (c *Client) sessionAndTurn() (sessionID, turnID string) {
 		return c.activeTurn.sessionID, c.activeTurn.turnID
 	}
 	return c.logicalSession, ""
+}
+
+func (c *Client) markInterruptRequested(turnID string) *pendingTurn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeTurn == nil || (turnID != "" && c.activeTurn.turnID != turnID) {
+		return nil
+	}
+	c.activeTurn.interruptRequested = true
+	return c.activeTurn
+}
+
+func (c *Client) clearInterruptRequested(pt *pendingTurn) {
+	if pt == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.activeTurn == pt {
+		pt.interruptRequested = false
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) isInterruptRequested() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.activeTurn != nil && c.activeTurn.interruptRequested
 }
 
 func (c *Client) markFirstOutput() {
