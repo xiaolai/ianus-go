@@ -220,6 +220,11 @@ type Callbacks struct {
 	Approvals     ApprovalHandler
 	OnAuthError   func(provider Provider, err error)
 	OnProtocolErr func(err error, raw json.RawMessage)
+	// OnQuotaSignal receives raw provider quota/account notifications
+	// (e.g. codex account/rateLimits/updated, account/updated, account/login/completed)
+	// so pkg/runtime routes them through the proved quota reducer without
+	// coupling pkg/dialect to pkg/quota.
+	OnQuotaSignal func(provider Provider, method string, raw json.RawMessage)
 }
 
 // AttachOptions configures a dialect SessionClient attached to a Transport.

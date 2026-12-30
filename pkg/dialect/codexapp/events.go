@@ -156,6 +156,11 @@ func (c *Client) handleNotification(n rpc.IncomingNotification) {
 		}
 		c.emitter.Event(activity.LevelL0, activity.KindDiagnosticStderr, sid, tid, n.Params, n.Raw)
 
+	case "account/rateLimits/updated", "account/updated", "account/login/completed":
+		if c.cb.OnQuotaSignal != nil {
+			c.cb.OnQuotaSignal(dialect.ProviderCodex, n.Method, dialect.CloneRaw(n.Params))
+		}
+
 	default:
 		// Fail open: L2 raw frame was already emitted verbatim by OnFrame.
 		// Known housekeeping notices (e.g., remoteControl/status/changed) and

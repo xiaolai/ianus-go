@@ -29,6 +29,8 @@ type Client struct {
 	sessions        map[string]string // nativeSessionID -> logical sessionID
 	activePrompts   map[string]*activePrompt
 	taintedSessions map[string]bool
+	hasCatalog      bool
+	catalog         SessionCatalog
 	doneCh          chan struct{}
 	closeOnce       sync.Once
 }
@@ -123,21 +125,14 @@ func (c *Client) StartSession(ctx context.Context, req dialect.StartSessionReque
 	if err := c.checkClosed(); err != nil {
 		return "", err
 	}
-	var resp sessionNewResponse
-	err := c.conn.Call(ctx, "session/new", sessionNewParams{
-		CWD:        req.CWD,
-		MCPServers: []mcpServerEntry{},
-	}, &resp)
+	nativeID, _, err := c.callSessionNew(ctx, req.CWD)
 	if err != nil {
-		return "", c.wrapCallError("session/new", err)
-	}
-	if resp.SessionID == "" {
-		return "", fmt.Errorf("%w: session/new returned empty sessionId", dialect.ErrProtocol)
+		return "", err
 	}
 	c.mu.Lock()
-	c.sessions[resp.SessionID] = req.SessionID
+	c.sessions[nativeID] = req.SessionID
 	c.mu.Unlock()
-	return resp.SessionID, nil
+	return nativeID, nil
 }
 
 // LoadSession loads an existing session via session/load.
