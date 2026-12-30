@@ -465,3 +465,82 @@ func TestErrorRedaction(t *testing.T) {
 		}
 	})
 }
+
+func TestStream_UpstreamError(t *testing.T) {
+	t.Run("error-object-redacted-and-terminates", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"error\":{\"message\":\"quota exceeded sk-secret123\"}}\n\ndata: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(Config{BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		ch, err := client.Stream(context.Background(), CompletionRequest{
+			Model:    "gpt-test",
+			Messages: []Message{{Role: "user", Content: "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		var events []StreamEvent
+		for ev := range ch {
+			events = append(events, ev)
+		}
+		if len(events) != 1 {
+			t.Fatalf("expected exactly 1 error event, got %d: %+v", len(events), events)
+		}
+		ev := events[0]
+		if ev.Done {
+			t.Fatalf("expected Done=false on upstream error event: %+v", ev)
+		}
+		if ev.Err == nil {
+			t.Fatal("expected StreamEvent.Err != nil")
+		}
+		msg := ev.Err.Error()
+		if strings.Contains(msg, "sk-secret123") {
+			t.Fatalf("stream error leaked secret: %q", msg)
+		}
+		if !strings.Contains(msg, "[REDACTED]") || !strings.Contains(msg, "quota exceeded") {
+			t.Fatalf("unexpected redacted stream error: %q", msg)
+		}
+	})
+
+	t.Run("null-error-passes-through", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(Config{BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		ch, err := client.Stream(context.Background(), CompletionRequest{
+			Model:    "gpt-test",
+			Messages: []Message{{Role: "user", Content: "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		var text strings.Builder
+		var sawDone bool
+		for ev := range ch {
+			if ev.Err != nil {
+				t.Fatalf("unexpected error: %v", ev.Err)
+			}
+			if ev.Done {
+				sawDone = true
+			}
+			if len(ev.Choices) > 0 {
+				text.WriteString(ev.Choices[0].Delta.Content)
+			}
+		}
+		if !sawDone || text.String() != "ok" {
+			t.Fatalf("got sawDone=%v text=%q, want true and ok", sawDone, text.String())
+		}
+	})
+}

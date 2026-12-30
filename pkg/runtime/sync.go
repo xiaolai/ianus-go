@@ -145,6 +145,23 @@ func (rt *Runtime) ensureAccountForSync(ctx context.Context, req ianussync.Reque
 			return fmt.Errorf("%w: account %q belongs to provider %q, requested %q",
 				ianussync.ErrInvalidInput, req.AccountID, acct.Provider, req.Provider)
 		}
+		if state.IsolationMode(acct.IsolationMode) != state.IsolationIsolated {
+			return fmt.Errorf("%w: account %q uses isolation mode %s, sync requires isolated mode",
+				ianussync.ErrInvalidInput, req.AccountID, state.IsolationMode(acct.IsolationMode))
+		}
+		destRoot := filepath.Join(req.HomeRoot, "engines", string(req.Provider), req.AccountID)
+		canonDest, cErr := canonicalSyncPath(destRoot)
+		if cErr != nil {
+			return fmt.Errorf("%w: canonicalize sync destination %q: %v", ianussync.ErrInvalidInput, destRoot, cErr)
+		}
+		canonProfile, cErr := canonicalSyncPath(acct.ProfileDir)
+		if cErr != nil {
+			return fmt.Errorf("%w: canonicalize account profile_dir %q: %v", ianussync.ErrInvalidInput, acct.ProfileDir, cErr)
+		}
+		if canonDest != canonProfile {
+			return fmt.Errorf("%w: account %q profile_dir %q does not match sync destination %q",
+				ianussync.ErrInvalidInput, req.AccountID, canonProfile, canonDest)
+		}
 		return nil
 	}
 	if !errors.Is(err, journal.ErrNotFound) {
@@ -203,4 +220,40 @@ func (rt *Runtime) fillSyncRequest(req ianussync.Request, readOnly bool) (ianuss
 		}
 	}
 	return req, nil
+}
+
+func canonicalSyncPath(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("empty path")
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(abs)
+	var tail []string
+	cur := clean
+	for {
+		resolved, rErr := filepath.EvalSymlinks(cur)
+		if rErr == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if !errors.Is(rErr, os.ErrNotExist) {
+			return "", rErr
+		}
+		if _, lErr := os.Lstat(cur); lErr == nil {
+			return "", rErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }

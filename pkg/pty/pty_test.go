@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -142,5 +143,53 @@ func TestRunStdinAndInvalidCommand(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "ECHO:alpha") {
 		t.Fatalf("Run stdout %q missing ECHO:alpha", out.String())
+	}
+}
+
+func TestRunStdinPipeLeavesTrailingBytes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = stdinR.Close() }()
+
+	if _, err := stdinW.WriteString("first\n"); err != nil {
+		_ = stdinW.Close()
+		t.Fatalf("write first line: %v", err)
+	}
+
+	var out bytes.Buffer
+	code, err := Run(ctx, Options{
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "IFS= read -r line; printf 'GOT:%s\\n' \"$line\""},
+		Stdin:  stdinR,
+		Stdout: &out,
+	})
+	if err != nil || code != 0 {
+		_ = stdinW.Close()
+		t.Fatalf("Run with pipe stdin = (%d, %v)", code, err)
+	}
+	if !strings.Contains(out.String(), "GOT:first") {
+		_ = stdinW.Close()
+		t.Fatalf("Run stdout %q missing GOT:first", out.String())
+	}
+
+	if _, err := stdinW.WriteString("second\n"); err != nil {
+		_ = stdinW.Close()
+		t.Fatalf("write trailing line: %v", err)
+	}
+	if err := stdinW.Close(); err != nil {
+		t.Fatalf("close stdinW: %v", err)
+	}
+
+	rest, err := io.ReadAll(stdinR)
+	if err != nil {
+		t.Fatalf("ReadAll trailing stdin: %v", err)
+	}
+	if string(rest) != "second\n" {
+		t.Fatalf("trailing bytes in pipe = %q, want %q", string(rest), "second\n")
 	}
 }

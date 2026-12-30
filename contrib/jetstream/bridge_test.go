@@ -3,8 +3,10 @@ package jetstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -321,5 +323,117 @@ func TestBridge_ValidationAndDefaultSubject(t *testing.T) {
 	}
 	if got := defaultSubject("ianus.activities", "..."); got != "ianus.activities.event" {
 		t.Fatalf("defaultSubject dots = %q", got)
+	}
+}
+
+func TestBridge_MaxPayloadAndSkipOversized(t *testing.T) {
+	ctx := context.Background()
+
+	// Default MaxPayload is 8 MiB (exceeding the 4 MiB RPC max frame).
+	store := openTestJournal(t)
+	src, err := NewJournalSource(store, journal.ActivityFilter{})
+	if err != nil {
+		t.Fatalf("NewJournalSource: %v", err)
+	}
+	bDefault, err := Open(ctx, Config{
+		Source:   src,
+		StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("Open default bridge: %v", err)
+	}
+	if got := bDefault.Conn().MaxPayload(); got != 8<<20 {
+		_ = bDefault.Close()
+		t.Fatalf("default Conn().MaxPayload() = %d, want %d", got, 8<<20)
+	}
+	// Verify a >4 MiB payload publishes cleanly under default 8 MiB limit.
+	bigPayload, _ := json.Marshal(map[string]string{"blob": strings.Repeat("a", 5<<20)})
+	if err := store.WithTx(ctx, func(tx *journal.Tx) error {
+		_, iErr := tx.InsertActivity(ctx, journal.ActivityRecord{
+			TS: time.Now().UnixNano(), ServerID: "srv-1", SessionID: "sess-1",
+			AccountID: "acct-1", Provider: "codex", Dialect: "codex",
+			Level: journal.LevelL1, Kind: "turn.big", Payload: bigPayload,
+		})
+		return iErr
+	}); err != nil {
+		_ = bDefault.Close()
+		t.Fatalf("InsertActivity big: %v", err)
+	}
+	if n, sErr := bDefault.SyncOnce(ctx); sErr != nil || n != 1 {
+		_ = bDefault.Close()
+		t.Fatalf("SyncOnce >4MiB = (%d, %v), want (1, nil)", n, sErr)
+	}
+	if err := bDefault.Close(); err != nil {
+		t.Fatalf("bDefault.Close: %v", err)
+	}
+
+	// Oversized record must be skipped and advance cursor without stalling subsequent valid records.
+	store2 := openTestJournal(t)
+	src2, err := NewJournalSource(store2, journal.ActivityFilter{})
+	if err != nil {
+		t.Fatalf("NewJournalSource 2: %v", err)
+	}
+	var seqs []int64
+	if err := store2.WithTx(ctx, func(tx *journal.Tx) error {
+		blobs := []string{"ok-1", strings.Repeat("x", 4096), "ok-3"}
+		for i, blob := range blobs {
+			payload, _ := json.Marshal(map[string]any{"idx": i, "blob": blob})
+			rec, iErr := tx.InsertActivity(ctx, journal.ActivityRecord{
+				TS: time.Now().UnixNano(), ServerID: "srv-1", SessionID: "sess-1",
+				AccountID: "acct-1", Provider: "codex", Dialect: "codex",
+				Level: journal.LevelL1, Kind: "turn.started", Payload: payload,
+			})
+			if iErr != nil {
+				return iErr
+			}
+			seqs = append(seqs, rec.Seq)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("insert batch: %v", err)
+	}
+
+	type dropEvent struct {
+		seq  int64
+		size int
+		err  error
+	}
+	var drops []dropEvent
+	b, err := Open(ctx, Config{
+		Source:     src2,
+		StoreDir:   t.TempDir(),
+		StreamName: "TEST_OVERSIZED",
+		MaxPayload: 1024,
+		OnDrop: func(rec OutboxRecord, size int, err error) {
+			drops = append(drops, dropEvent{seq: rec.Seq, size: size, err: err})
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open oversized bridge: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	n, err := b.SyncOnce(ctx)
+	if err != nil {
+		t.Fatalf("SyncOnce with oversized record: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("SyncOnce published = %d, want 2", n)
+	}
+	if b.SkippedOversized() != 1 {
+		t.Fatalf("SkippedOversized = %d, want 1", b.SkippedOversized())
+	}
+	if b.LastSeq() != seqs[2] {
+		t.Fatalf("LastSeq = %d, want %d", b.LastSeq(), seqs[2])
+	}
+	if len(drops) != 1 || drops[0].seq != seqs[1] || drops[0].size <= 1024 || !errors.Is(drops[0].err, ErrPayloadTooLarge) {
+		t.Fatalf("unexpected drops = %+v", drops)
+	}
+	got := fetchStreamRecords(t, b, "TEST_OVERSIZED")
+	if len(got) != 2 || got[0].Seq != seqs[0] || got[1].Seq != seqs[2] {
+		t.Fatalf("unexpected stream records = %+v", got)
+	}
+	if n2, err := b.SyncOnce(ctx); err != nil || n2 != 0 || b.SkippedOversized() != 1 || len(drops) != 1 {
+		t.Fatalf("second SyncOnce = (%d, %v) skipped=%d drops=%d", n2, err, b.SkippedOversized(), len(drops))
 	}
 }

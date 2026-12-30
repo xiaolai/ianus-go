@@ -285,6 +285,19 @@ func (c *Client) consumeSSE(ctx context.Context, body io.ReadCloser, ch chan<- S
 			emit(StreamEvent{Done: true})
 			return false, true
 		}
+		var errEnv struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(payload), &errEnv); err == nil {
+			if rawErr := bytes.TrimSpace(errEnv.Error); len(rawErr) > 0 && string(rawErr) != "null" {
+				summary := c.redactor.sanitizeErrorBody([]byte(payload), "application/json")
+				emit(StreamEvent{Err: &APIError{
+					StatusCode: http.StatusOK,
+					Summary:    summary,
+				}})
+				return false, true
+			}
+		}
 		var ev StreamEvent
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
 			emit(StreamEvent{Err: fmt.Errorf("cliproxy: decode SSE event: %w", err)})

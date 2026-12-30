@@ -16,7 +16,7 @@ const (
 var (
 	authHeaderRe    = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"',;\\]+`)
 	kvSecretRe      = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|api_key|apikey|authorization|password|secret|token|cookie|session_id|lgm_[a-z0-9_]*)\b(["']?\s*[:=]\s*["']?)(\[REDACTED\]|[^"'&\s\\,;]+)`)
-	prefixedTokenRe = regexp.MustCompile(`(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|lgm_[A-Za-z0-9_-]+)`)
+	prefixedTokenRe = regexp.MustCompile(`(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|\bsk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|lgm_[A-Za-z0-9_-]+)`)
 	htmlPrefixRe    = regexp.MustCompile(`(?is)^\s*(?:<!doctype\s+html|<html\b|<head\b|<body\b)`)
 )
 
