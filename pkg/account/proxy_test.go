@@ -84,8 +84,8 @@ func TestProxyResolveEnvDefaultAndInheritAndOverride(t *testing.T) {
 	}
 
 	// Percent-encoded credentials register raw, canonical, and decoded forms.
-	_, encSecrets, err := account.ResolveProxyEnv(account.ProxyConfig{
-		HTTPSProxy: "http://alice:pa%2fss@127.0.0.1:7890", //nolint:gosec // G101: synthetic test URL
+	_, encSecrets, err := account.ResolveProxyEnv(account.ProxyConfig{ //nolint:gosec // G101: synthetic test URL
+		HTTPSProxy: "http://alice:pa%2fss@127.0.0.1:7890",
 	}, nil)
 	if err != nil {
 		t.Fatalf("encoded ResolveProxyEnv err: %v", err)
