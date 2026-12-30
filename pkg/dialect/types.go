@@ -48,13 +48,13 @@ const (
 
 // Capabilities reports protocol features supported by a dialect.
 type Capabilities struct {
-	Resume      bool
-	Fork        bool
-	Approvals   bool
-	Interrupt   bool
-	Streaming   bool
-	Usage       bool
-	AuthMethods []string
+	Resume      bool     `json:"resume"`
+	Fork        bool     `json:"fork"`
+	Approvals   bool     `json:"approvals"`
+	Interrupt   bool     `json:"interrupt"`
+	Streaming   bool     `json:"streaming"`
+	Usage       bool     `json:"usage"`
+	AuthMethods []string `json:"auth_methods,omitempty"`
 }
 
 // LaunchPlan describes a subprocess command without importing pkg/proc.
@@ -105,15 +105,15 @@ type Transport struct {
 
 // ServerInfo captures normalized metadata returned by Initialize.
 type ServerInfo struct {
-	Name            string
-	Version         string
-	ProtocolVersion string
-	Capabilities    Capabilities
-	CodexHome       string
-	PlatformFamily  string
-	PlatformOS      string
-	AuthMethods     []string
-	Meta            json.RawMessage
+	Name            string          `json:"name"`
+	Version         string          `json:"version,omitempty"`
+	ProtocolVersion string          `json:"protocol_version,omitempty"`
+	Capabilities    Capabilities    `json:"capabilities"`
+	CodexHome       string          `json:"codex_home,omitempty"`
+	PlatformFamily  string          `json:"platform_family,omitempty"`
+	PlatformOS      string          `json:"platform_os,omitempty"`
+	AuthMethods     []string        `json:"auth_methods,omitempty"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
 }
 
 // StartSessionRequest starts a new native provider session or thread.
@@ -142,12 +142,12 @@ type StartTurnRequest struct {
 
 // TurnResult reports the terminal outcome of a turn.
 type TurnResult struct {
-	Status            string
-	Summary           string
-	Error             string
-	StopReason        string
-	Usage             json.RawMessage
-	PermissionDenials json.RawMessage
+	Status            string          `json:"status"`
+	Summary           string          `json:"summary,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	StopReason        string          `json:"stop_reason,omitempty"`
+	Usage             json.RawMessage `json:"usage,omitempty"`
+	PermissionDenials json.RawMessage `json:"permission_denials,omitempty"`
 }
 
 // ApprovalDecisionKind selects how a reverse approval prompt is resolved.

@@ -113,8 +113,10 @@ type turnEventParams struct {
 }
 
 type itemEnvelope struct {
-	ID   string `json:"id"`
-	Type string `json:"type"`
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	Text    string          `json:"text,omitempty"`
+	Content json.RawMessage `json:"content,omitempty"`
 }
 
 type itemEventParams struct {
@@ -128,6 +130,12 @@ type deltaEventParams struct {
 	TurnID   string `json:"turnId"`
 	ItemID   string `json:"itemId"`
 	Delta    string `json:"delta"`
+}
+
+type tokenUsageEventParams struct {
+	ThreadID   string          `json:"threadId"`
+	TurnID     string          `json:"turnId,omitempty"`
+	TokenUsage json.RawMessage `json:"tokenUsage,omitempty"`
 }
 
 type threadIDParams struct {
@@ -155,6 +163,9 @@ type approvalBaseParams struct {
 func mapRPCError(method string, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, rpc.ErrConnClosed) {
+		return dialect.ErrClientClosed
 	}
 	var rpcErr *rpc.RPCError
 	if errors.As(err, &rpcErr) {

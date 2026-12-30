@@ -1,8 +1,10 @@
 package acp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/rpc"
@@ -131,6 +133,21 @@ type sessionUpdateHeader struct {
 	Status        string `json:"status"`
 }
 
+type messageChunkUpdate struct {
+	Content *contentBlock `json:"content"`
+}
+
+func extractChunkText(raw json.RawMessage) string {
+	var u messageChunkUpdate
+	if err := json.Unmarshal(raw, &u); err != nil || u.Content == nil {
+		return ""
+	}
+	if u.Content.Type != "" && u.Content.Type != "text" {
+		return ""
+	}
+	return u.Content.Text
+}
+
 // PermissionOption describes one choice in session/request_permission.
 type PermissionOption struct {
 	OptionID string `json:"optionId"`
@@ -154,6 +171,9 @@ func mapACPError(provider dialect.Provider, method string, err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, rpc.ErrConnClosed) {
+		return fmt.Errorf("%w: %s: %w", dialect.ErrClientClosed, method, err)
+	}
 	var rpcErr *rpc.RPCError
 	if errors.As(err, &rpcErr) {
 		switch rpcErr.Code {
@@ -171,6 +191,8 @@ func mapACPError(provider dialect.Provider, method string, err error) error {
 				Code:     rpcErr.Code,
 				Message:  rpcErr.Message,
 			}
+		case rpc.CodeResourceNotFound:
+			return fmt.Errorf("%w: %s: %w", dialect.ErrProtocol, method, rpcErr)
 		}
 	}
 	return err
@@ -188,6 +210,11 @@ func mapStopReason(stopReason string) string {
 		}
 		return stopReason
 	}
+}
+
+func hasCapabilityJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func (r InitializeResponse) normalizedCapabilities() dialect.Capabilities {
@@ -208,10 +235,10 @@ func (r InitializeResponse) normalizedCapabilities() dialect.Capabilities {
 		sc = r.AgentCapabilities.SessionCapsSnake
 	}
 	if sc != nil {
-		if len(sc.Resume) > 0 || len(sc.Load) > 0 {
+		if hasCapabilityJSON(sc.Resume) || hasCapabilityJSON(sc.Load) {
 			caps.Resume = true
 		}
-		if len(sc.Fork) > 0 {
+		if hasCapabilityJSON(sc.Fork) {
 			caps.Fork = true
 		}
 	}

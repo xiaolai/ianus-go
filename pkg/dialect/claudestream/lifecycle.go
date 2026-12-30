@@ -74,7 +74,7 @@ func (c *Client) CancelTurn(ctx context.Context, _, turnID string) error {
 
 // Close closes the transport streams and waits for all internal goroutines.
 func (c *Client) Close() error {
-	err := c.shutdown()
+	err := c.shutdown(false)
 	c.wg.Wait()
 	return err
 }
@@ -84,9 +84,11 @@ func (c *Client) Done() <-chan struct{} {
 	return c.closedCh
 }
 
-func (c *Client) shutdown() error {
+func (c *Client) shutdown(drainCompleted bool) error {
 	var closeErr error
 	c.closeOnce.Do(func() {
+		var cancelApproval context.CancelFunc
+		var dropped []firstOutputTask
 		c.mu.Lock()
 		c.closed = true
 		for reqID, ch := range c.pendingCtrl {
@@ -94,17 +96,36 @@ func (c *Client) shutdown() error {
 			delete(c.pendingCtrl, reqID)
 		}
 		if c.activeTurn != nil {
+			cancelApproval = c.activeTurn.cancelApproval
 			if !c.activeTurn.done {
 				c.activeTurn.done = true
-				c.activeTurn.ch <- dialect.TurnResult{Status: "lost", Error: "connection closed"}
+				c.activeTurn.ch <- turnOutcome{
+					res: dialect.TurnResult{Status: "lost", Error: "connection closed"},
+					err: dialect.ErrClientClosed,
+				}
 				close(c.activeTurn.ch)
 			}
 			c.activeTurn = nil
 		}
-		dropped := c.firstOutputQueue
-		c.firstOutputQueue = nil
+		if drainCompleted && len(c.firstOutputQueue) > 0 {
+			kept := c.firstOutputQueue[:0]
+			for _, task := range c.firstOutputQueue {
+				if task.completed && task.pt != nil && !task.pt.abandoned {
+					kept = append(kept, task)
+				} else {
+					dropped = append(dropped, task)
+				}
+			}
+			c.firstOutputQueue = kept
+		} else {
+			dropped = c.firstOutputQueue
+			c.firstOutputQueue = nil
+		}
 		c.mu.Unlock()
 
+		if cancelApproval != nil {
+			cancelApproval()
+		}
 		for _, task := range dropped {
 			close(task.done)
 		}
@@ -123,28 +144,38 @@ func (c *Client) shutdown() error {
 }
 
 func (c *Client) removeTurn(pt *pendingTurn) {
+	var cancelApproval context.CancelFunc
 	c.mu.Lock()
 	if c.activeTurn == pt {
 		c.activeTurn = nil
 	}
 	if !pt.done {
 		pt.done = true
+		cancelApproval = pt.cancelApproval
 		close(pt.ch)
 	}
 	c.mu.Unlock()
+	if cancelApproval != nil {
+		cancelApproval()
+	}
 }
 
 // abandonTurn marks an active turn whose caller exited on ctx.Done() as
 // abandoned while keeping c.activeTurn occupied until its wire result frame
 // drains, preventing a subsequent StartTurn from misattributing that late result.
 func (c *Client) abandonTurn(pt *pendingTurn) {
+	var cancelApproval context.CancelFunc
 	c.mu.Lock()
 	if !pt.done {
 		pt.done = true
 		pt.abandoned = true
+		cancelApproval = pt.cancelApproval
 		close(pt.ch)
 	}
 	c.mu.Unlock()
+	if cancelApproval != nil {
+		cancelApproval()
+	}
 }
 
 func (c *Client) handleResult(env inboundEnvelope, raw json.RawMessage) {
@@ -158,15 +189,41 @@ func (c *Client) handleResult(env inboundEnvelope, raw json.RawMessage) {
 	abandoned := pt.abandoned
 	interrupted := pt.interruptRequested
 	alreadyDone := pt.done
+	cancelApproval := pt.cancelApproval
 	c.activeTurn = nil
 	if !abandoned && !alreadyDone {
 		pt.done = true
+		for i := range c.firstOutputQueue {
+			if c.firstOutputQueue[i].pt == pt {
+				c.firstOutputQueue[i].completed = true
+			}
+		}
 	}
 	c.mu.Unlock()
+	if cancelApproval != nil {
+		cancelApproval()
+	}
 
-	status := mapResultStatus(env.Subtype, env.IsError, env.StopReason)
-	if status == "failed" && interrupted {
-		status = "cancelled"
+	origStatus := mapResultStatus(env.Subtype, env.IsError, env.StopReason)
+	status := origStatus
+	var authErr *dialect.AuthError
+	if origStatus == "failed" {
+		if code, ok := parseHTTPStatus(env.APIErrorStatus); ok && (code == 401 || code == 403) {
+			msg := env.Result
+			if msg == "" {
+				msg = env.Subtype
+			}
+			if msg == "" {
+				msg = fmt.Sprintf("HTTP %d", code)
+			}
+			authErr = &dialect.AuthError{
+				Provider: dialect.ProviderClaude,
+				Code:     code,
+				Message:  msg,
+			}
+		} else if interrupted {
+			status = "cancelled"
+		}
 	}
 	res := dialect.TurnResult{
 		Status:            status,
@@ -182,6 +239,9 @@ func (c *Client) handleResult(env inboundEnvelope, raw json.RawMessage) {
 			res.Error = env.Result
 		}
 	}
+	if hasJSONPayload(env.Usage) {
+		c.emitter.Event(activity.LevelL1, activity.KindUsageUpdated, sid, tid, env.Usage, nil)
+	}
 	kind := activity.KindTurnCompleted
 	switch status {
 	case "failed":
@@ -189,13 +249,33 @@ func (c *Client) handleResult(env inboundEnvelope, raw json.RawMessage) {
 	case "cancelled":
 		kind = activity.KindTurnCancelled
 	}
-	c.emitter.Event(activity.LevelL0, kind, sid, tid, raw, raw)
+	c.emitter.Event(activity.LevelL0, kind, sid, tid, raw, nil)
 
+	if authErr != nil && c.cb.OnAuthError != nil {
+		c.cb.OnAuthError(dialect.ProviderClaude, authErr)
+	}
 	if abandoned || alreadyDone {
 		return
 	}
-	pt.ch <- res
+	var outErr error
+	if authErr != nil {
+		outErr = authErr
+	}
+	pt.ch <- turnOutcome{res: res, err: outErr}
 	close(pt.ch)
+}
+
+func (c *Client) approvalTarget() (pt *pendingTurn, sid, tid string, appCtx context.Context, inactive bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pt = c.activeTurn
+	if pt == nil || pt.done || pt.abandoned || pt.approvalCtx == nil {
+		if pt != nil {
+			return pt, pt.sessionID, pt.turnID, nil, true
+		}
+		return nil, c.logicalSession, "", nil, true
+	}
+	return pt, pt.sessionID, pt.turnID, pt.approvalCtx, false
 }
 
 func (c *Client) sessionAndTurn() (sessionID, turnID string) {
@@ -232,6 +312,7 @@ func (c *Client) markFirstOutput() {
 	c.activeTurn.firstOutDone = done
 	c.firstOutputQueue = append(c.firstOutputQueue, firstOutputTask{
 		turnID: c.activeTurn.turnID,
+		pt:     c.activeTurn,
 		done:   done,
 	})
 	c.mu.Unlock()
@@ -248,23 +329,36 @@ func (c *Client) firstOutputWorker() {
 	for {
 		select {
 		case <-c.closedCh:
+			c.drainFirstOutputQueue(true)
 			return
 		case <-c.firstOutputCh:
-			for {
-				c.mu.Lock()
-				if c.closed || len(c.firstOutputQueue) == 0 {
-					c.mu.Unlock()
-					break
-				}
-				task := c.firstOutputQueue[0]
-				c.firstOutputQueue[0] = firstOutputTask{}
-				c.firstOutputQueue = c.firstOutputQueue[1:]
-				c.mu.Unlock()
-
-				c.cb.OnFirstOutput(task.turnID)
-				close(task.done)
-			}
+			c.drainFirstOutputQueue(false)
 		}
+	}
+}
+
+func (c *Client) drainFirstOutputQueue(closing bool) {
+	for {
+		c.mu.Lock()
+		if len(c.firstOutputQueue) == 0 {
+			c.mu.Unlock()
+			return
+		}
+		task := c.firstOutputQueue[0]
+		if !closing && c.closed && !task.completed {
+			c.mu.Unlock()
+			return
+		}
+		c.firstOutputQueue[0] = firstOutputTask{}
+		c.firstOutputQueue = c.firstOutputQueue[1:]
+		skip := (task.pt != nil && task.pt.abandoned) || ((closing || c.closed) && !task.completed)
+		task.pt = nil
+		c.mu.Unlock()
+
+		if !skip {
+			c.cb.OnFirstOutput(task.turnID)
+		}
+		close(task.done)
 	}
 }
 
@@ -288,6 +382,5 @@ func (c *Client) waitFirstOutput(ctx context.Context, pt *pendingTurn) {
 	select {
 	case <-done:
 	case <-ctx.Done():
-	case <-c.closedCh:
 	}
 }

@@ -1,11 +1,16 @@
 package codexapp
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"unicode/utf8"
 
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 )
+
+const maxSummaryBytes = 64 * 1024
 
 type deferredCompletion struct {
 	res    dialect.TurnResult
@@ -15,27 +20,36 @@ type deferredCompletion struct {
 }
 
 func (c *Client) removeTurn(threadID string, pt *pendingTurn) {
+	var cancel context.CancelFunc
 	c.mu.Lock()
 	if cur, ok := c.activeTurns[threadID]; ok && cur == pt {
 		delete(c.activeTurns, threadID)
 	}
 	if !pt.done {
 		pt.done = true
+		pt.interruptRequested = false
+		cancel = pt.cancelApproval
 		close(pt.ch)
 	}
 	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // abandonTurn records an abandoned turn's nativeTurnID so delayed notifications
 // for it can never match a subsequent turn. If the nativeTurnID is still unknown,
 // the thread is tainted to reject admitting another turn onto an ambiguous wire.
 func (c *Client) abandonTurn(threadID string, pt *pendingTurn) {
+	var cancel context.CancelFunc
 	c.mu.Lock()
 	if cur, ok := c.activeTurns[threadID]; ok && cur == pt {
 		delete(c.activeTurns, threadID)
 	}
 	if !pt.done {
 		pt.done = true
+		pt.interruptRequested = false
+		cancel = pt.cancelApproval
 		close(pt.ch)
 		if pt.nativeTurnID != "" {
 			if c.abandonedNative[threadID] == nil {
@@ -47,6 +61,9 @@ func (c *Client) abandonTurn(threadID string, pt *pendingTurn) {
 		}
 	}
 	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (c *Client) isAbandonedOrCompletedLocked(threadID, nativeTurnID string) bool {
@@ -57,18 +74,28 @@ func (c *Client) isAbandonedOrCompletedLocked(threadID, nativeTurnID string) boo
 	return abandoned
 }
 
-func (c *Client) bindNativeTurnLocked(threadID string, pt *pendingTurn, nativeTurnID string) *deferredCompletion {
+func (c *Client) bindNativeTurnLocked(threadID string, pt *pendingTurn, nativeTurnID string) (*deferredCompletion, context.CancelFunc) {
+	if pt.nativeTurnID != "" {
+		return nil, nil
+	}
 	pt.nativeTurnID = nativeTurnID
 	dc, ok := pt.deferred[nativeTurnID]
 	pt.deferred = nil
-	if !ok {
-		return nil
+	if ok {
+		dcCopy := dc
+		dcCopy.res = finalizeResultLocked(pt, dcCopy.res)
+		pt.done = true
+		pt.interruptRequested = false
+		c.lastCompleted[threadID] = nativeTurnID
+		delete(c.activeTurns, threadID)
+		return &dcCopy, pt.cancelApproval
 	}
-	dcCopy := dc
-	pt.done = true
-	c.lastCompleted[threadID] = nativeTurnID
-	delete(c.activeTurns, threadID)
-	return &dcCopy
+	if pt.interruptRequested && !c.closed {
+		pt.interruptRequested = false
+		c.wg.Add(1)
+		go c.sendDeferredInterrupt(threadID, nativeTurnID)
+	}
+	return nil, nil
 }
 
 func (c *Client) completeTurn(
@@ -111,9 +138,15 @@ func (c *Client) completeTurn(
 		return
 	}
 	sid, tid := pt.sessionID, pt.turnID
+	res = finalizeResultLocked(pt, res)
 	pt.done = true
+	pt.interruptRequested = false
+	cancel := pt.cancelApproval
 	delete(c.activeTurns, threadID)
 	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 
 	c.emitAndFinish(pt, sid, tid, deferredCompletion{
 		res:    res,
@@ -123,6 +156,16 @@ func (c *Client) completeTurn(
 	})
 }
 
+func finalizeResultLocked(pt *pendingTurn, res dialect.TurnResult) dialect.TurnResult {
+	if res.Summary == "" && len(pt.summary) > 0 {
+		res.Summary = string(pt.summary)
+	}
+	if len(res.Usage) == 0 && len(pt.lastUsage) > 0 {
+		res.Usage = dialect.CloneRaw(pt.lastUsage)
+	}
+	return res
+}
+
 func (c *Client) emitAndFinish(pt *pendingTurn, sid, tid string, dc deferredCompletion) {
 	c.emitter.Event(activity.LevelL0, dc.kind, sid, tid, dc.params, dc.raw)
 	pt.ch <- dc.res
@@ -130,43 +173,117 @@ func (c *Client) emitAndFinish(pt *pendingTurn, sid, tid string, dc deferredComp
 }
 
 func (c *Client) failAllTurns(reason string) {
+	var cancels []context.CancelFunc
 	c.mu.Lock()
 	for tid, pt := range c.activeTurns {
 		if !pt.done {
 			pt.done = true
+			pt.interruptRequested = false
+			if pt.cancelApproval != nil {
+				cancels = append(cancels, pt.cancelApproval)
+			}
 			pt.ch <- dialect.TurnResult{Status: "lost", Error: reason}
 			close(pt.ch)
 		}
 		delete(c.activeTurns, tid)
 	}
 	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
-func (c *Client) sessionAndTurn(threadID string) (sessionID, turnID string) {
+func (c *Client) sessionAndTurnForNative(threadID, nativeTurnID string) (sessionID, turnID string, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.sessionAndTurnLocked(threadID)
+	return c.sessionAndTurnForNativeLocked(threadID, nativeTurnID)
 }
 
-func (c *Client) sessionAndTurnLocked(threadID string) (sessionID, turnID string) {
-	if pt, ok := c.activeTurns[threadID]; ok {
-		return pt.sessionID, pt.turnID
+func (c *Client) sessionAndTurnForNativeLocked(threadID, nativeTurnID string) (sessionID, turnID string, ok bool) {
+	if nativeTurnID != "" && c.isAbandonedOrCompletedLocked(threadID, nativeTurnID) {
+		return "", "", false
 	}
-	return c.sessions[threadID], ""
+	if pt := c.activeTurns[threadID]; pt != nil && !pt.done {
+		if nativeTurnID != "" && pt.nativeTurnID != "" && pt.nativeTurnID != nativeTurnID {
+			return "", "", false
+		}
+		return pt.sessionID, pt.turnID, true
+	}
+	return c.sessions[threadID], "", true
 }
 
-func (c *Client) markFirstOutput(threadID string) {
+func (c *Client) markFirstOutput(threadID, nativeTurnID string) {
 	if c.cb.OnFirstOutput == nil {
 		return
 	}
 	var turnID string
 	c.mu.Lock()
-	if pt, ok := c.activeTurns[threadID]; ok && !pt.firstOutput {
-		pt.firstOutput = true
-		turnID = pt.turnID
+	if nativeTurnID != "" && c.isAbandonedOrCompletedLocked(threadID, nativeTurnID) {
+		c.mu.Unlock()
+		return
+	}
+	if pt := c.activeTurns[threadID]; pt != nil && !pt.done && !pt.firstOutput {
+		if nativeTurnID == "" || pt.nativeTurnID == "" || pt.nativeTurnID == nativeTurnID {
+			pt.firstOutput = true
+			turnID = pt.turnID
+		}
 	}
 	c.mu.Unlock()
 	if turnID != "" {
 		c.cb.OnFirstOutput(turnID)
 	}
+}
+
+func (c *Client) recordMessageDelta(threadID, nativeTurnID, delta string) (sessionID, turnID string, ok bool) {
+	var firstTurnID string
+	c.mu.Lock()
+	sessionID, turnID, ok = c.sessionAndTurnForNativeLocked(threadID, nativeTurnID)
+	if !ok {
+		c.mu.Unlock()
+		return "", "", false
+	}
+	if pt := c.activeTurns[threadID]; pt != nil && !pt.done {
+		if delta != "" && len(pt.summary) < maxSummaryBytes {
+			rem := maxSummaryBytes - len(pt.summary)
+			chunk := delta
+			if len(chunk) > rem {
+				chunk = truncateUTF8(chunk, rem)
+			}
+			pt.summary = append(pt.summary, chunk...)
+		}
+		if c.cb.OnFirstOutput != nil && !pt.firstOutput {
+			pt.firstOutput = true
+			firstTurnID = pt.turnID
+		}
+	}
+	c.mu.Unlock()
+	if firstTurnID != "" {
+		c.cb.OnFirstOutput(firstTurnID)
+	}
+	return sessionID, turnID, true
+}
+
+func (c *Client) recordUsage(threadID, nativeTurnID string, usage json.RawMessage) (sessionID, turnID string, ok bool) {
+	trimmed := bytes.TrimSpace(usage)
+	c.mu.Lock()
+	sessionID, turnID, ok = c.sessionAndTurnForNativeLocked(threadID, nativeTurnID)
+	if !ok {
+		c.mu.Unlock()
+		return "", "", false
+	}
+	if pt := c.activeTurns[threadID]; pt != nil && !pt.done && len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		pt.lastUsage = dialect.CloneRaw(trimmed)
+	}
+	c.mu.Unlock()
+	return sessionID, turnID, true
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
 }

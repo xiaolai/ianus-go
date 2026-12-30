@@ -6,28 +6,39 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/rpc"
 )
 
+const deferredInterruptTimeout = 5 * time.Second
+
 type pendingTurn struct {
-	sessionID    string
-	turnID       string
-	nativeTurnID string
-	firstOutput  bool
-	done         bool
-	deferred     map[string]deferredCompletion
-	ch           chan dialect.TurnResult
+	sessionID          string
+	turnID             string
+	nativeTurnID       string
+	firstOutput        bool
+	interruptRequested bool
+	done               bool
+	approvalCtx        context.Context
+	cancelApproval     context.CancelFunc
+	summary            []byte
+	lastUsage          json.RawMessage
+	deferred           map[string]deferredCompletion
+	ch                 chan dialect.TurnResult
 }
 
 // Client drives one attached codex app-server stdio connection.
 type Client struct {
 	conn       *rpc.Conn
+	connCtx    context.Context
+	cancelConn context.CancelFunc
 	emitter    *dialect.Emitter
 	cb         dialect.Callbacks
 	clientName string
 	clientVer  string
+	wg         sync.WaitGroup
 
 	mu              sync.Mutex
 	sessions        map[string]string // nativeThreadID -> sessionID
@@ -42,7 +53,10 @@ type Client struct {
 
 func newClient(tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOptions) *Client {
 	name, ver := dialect.ClientIdentity(opts)
+	connCtx, cancelConn := context.WithCancel(context.Background())
 	c := &Client{
+		connCtx:         connCtx,
+		cancelConn:      cancelConn,
 		emitter:         dialect.NewEmitter(dialect.ProviderCodex, dialect.DialectCodexApp, cb, opts),
 		cb:              cb,
 		clientName:      name,
@@ -79,6 +93,7 @@ func newClient(tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOp
 
 func (c *Client) watchDone() {
 	<-c.conn.Done()
+	c.cancelConn()
 	c.failAllTurns("connection closed")
 	c.closeOnce.Do(func() {
 		close(c.doneCh)
@@ -169,22 +184,27 @@ func (c *Client) ResumeSession(ctx context.Context, req dialect.ResumeSessionReq
 }
 
 // CloseSession untracks nativeID locally (codex app-server has no thread/close RPC).
+// Tracking maps for abandoned, completed, and tainted threads are also cleared
+// when no turn is currently active on nativeID.
 func (c *Client) CloseSession(_ context.Context, nativeID string) error {
 	c.mu.Lock()
 	delete(c.sessions, nativeID)
+	if _, active := c.activeTurns[nativeID]; !active {
+		delete(c.lastCompleted, nativeID)
+		delete(c.abandonedNative, nativeID)
+		delete(c.taintedThreads, nativeID)
+	}
 	c.mu.Unlock()
 	return nil
 }
 
 // StartTurn sends turn/start and waits strictly for turn/completed.
 func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (dialect.TurnResult, error) {
+	if err := ctx.Err(); err != nil {
+		return dialect.TurnResult{}, err
+	}
 	if req.NativeID == "" {
 		return dialect.TurnResult{}, fmt.Errorf("%w: empty native thread id", dialect.ErrProtocol)
-	}
-	pt := &pendingTurn{
-		sessionID: req.SessionID,
-		turnID:    req.TurnID,
-		ch:        make(chan dialect.TurnResult, 1),
 	}
 
 	c.mu.Lock()
@@ -195,6 +215,14 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 	if _, exists := c.activeTurns[req.NativeID]; exists || c.taintedThreads[req.NativeID] {
 		c.mu.Unlock()
 		return dialect.TurnResult{}, dialect.ErrTurnInProgress
+	}
+	approvalCtx, cancelApproval := context.WithCancel(c.connCtx)
+	pt := &pendingTurn{
+		sessionID:      req.SessionID,
+		turnID:         req.TurnID,
+		approvalCtx:    approvalCtx,
+		cancelApproval: cancelApproval,
+		ch:             make(chan dialect.TurnResult, 1),
 	}
 	c.activeTurns[req.NativeID] = pt
 	if req.SessionID != "" {
@@ -218,18 +246,25 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 	}
 
 	var matched *deferredCompletion
+	var cancelMatched context.CancelFunc
 	sid, tid := pt.sessionID, pt.turnID
 	c.mu.Lock()
-	if !pt.done && resp.Turn.ID != "" {
-		matched = c.bindNativeTurnLocked(req.NativeID, pt, resp.Turn.ID)
+	if !pt.done && pt.nativeTurnID == "" && resp.Turn.ID != "" {
+		matched, cancelMatched = c.bindNativeTurnLocked(req.NativeID, pt, resp.Turn.ID) //nolint:contextcheck // deferred interrupt uses connection lifetime context
 	}
 	c.mu.Unlock()
+	if cancelMatched != nil {
+		cancelMatched()
+	}
 	if matched != nil {
 		c.emitAndFinish(pt, sid, tid, *matched)
 	}
 
 	select {
 	case res := <-pt.ch:
+		if res.Status == "lost" {
+			return res, dialect.ErrClientClosed
+		}
 		return res, nil
 	case <-ctx.Done():
 		c.abandonTurn(req.NativeID, pt)
@@ -237,6 +272,9 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 	case <-c.doneCh:
 		select {
 		case res := <-pt.ch:
+			if res.Status == "lost" {
+				return res, dialect.ErrClientClosed
+			}
 			return res, nil
 		default:
 			return dialect.TurnResult{Status: "lost", Error: "connection closed"}, dialect.ErrClientClosed
@@ -245,8 +283,8 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 }
 
 // CancelTurn sends turn/interrupt for the active turn on nativeID.
-// When turnID is non-empty, it rejects stale, mismatched, or unstarted turn IDs
-// before dispatching turn/interrupt.
+// When turnID matches the active turn before nativeTurnID binds, it records
+// interruptRequested and dispatches turn/interrupt asynchronously on bind.
 func (c *Client) CancelTurn(ctx context.Context, nativeID, turnID string) error {
 	var targetTurnID string
 	c.mu.Lock()
@@ -256,12 +294,30 @@ func (c *Client) CancelTurn(ctx context.Context, nativeID, turnID string) error 
 	}
 	pt := c.activeTurns[nativeID]
 	if turnID != "" {
-		if pt == nil || pt.done || pt.turnID != turnID || pt.nativeTurnID == "" {
+		if pt == nil || pt.done || pt.turnID != turnID {
 			c.mu.Unlock()
 			return fmt.Errorf("%w: %s", dialect.ErrTurnNotFound, turnID)
 		}
+		if pt.nativeTurnID == "" {
+			if err := ctx.Err(); err != nil {
+				c.mu.Unlock()
+				return err
+			}
+			pt.interruptRequested = true
+			c.mu.Unlock()
+			return nil
+		}
 		targetTurnID = pt.nativeTurnID
-	} else if pt != nil && !pt.done && pt.nativeTurnID != "" {
+	} else if pt != nil && !pt.done {
+		if pt.nativeTurnID == "" {
+			if err := ctx.Err(); err != nil {
+				c.mu.Unlock()
+				return err
+			}
+			pt.interruptRequested = true
+			c.mu.Unlock()
+			return nil
+		}
 		targetTurnID = pt.nativeTurnID
 	}
 	c.mu.Unlock()
@@ -274,14 +330,27 @@ func (c *Client) CancelTurn(ctx context.Context, nativeID, turnID string) error 
 	return c.wrapCallError("turn/interrupt", err)
 }
 
+func (c *Client) sendDeferredInterrupt(threadID, nativeTurnID string) {
+	defer c.wg.Done()
+	ctx, cancel := context.WithTimeout(c.connCtx, deferredInterruptTimeout)
+	defer cancel()
+	var resp json.RawMessage
+	_ = c.conn.Call(ctx, "turn/interrupt", turnInterruptParams{
+		ThreadID: threadID,
+		TurnID:   nativeTurnID,
+	}, &resp)
+}
+
 // Close shuts down the underlying RPC connection and waits for all goroutines.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()
+	c.cancelConn()
 	err := c.conn.Close()
 	c.failAllTurns("client closed")
 	<-c.doneCh
+	c.wg.Wait()
 	return err
 }
 

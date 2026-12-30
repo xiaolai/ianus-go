@@ -1,6 +1,11 @@
 package claudestream
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"strconv"
+	"strings"
+)
 
 type outboundControlRequest struct {
 	Type      string `json:"type"`
@@ -77,6 +82,7 @@ type canUseToolRequest struct {
 type messagePayload struct {
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
+	Usage   json.RawMessage `json:"usage,omitempty"`
 }
 
 type contentBlock struct {
@@ -99,4 +105,27 @@ func mapResultStatus(subtype string, isError bool, stopReason string) string {
 		return "failed"
 	}
 	return "completed"
+}
+
+func hasJSONPayload(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseHTTPStatus(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false
+	}
+	var code int
+	if err := json.Unmarshal(trimmed, &code); err == nil {
+		return code, true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return parsed, true
+		}
+	}
+	return 0, false
 }

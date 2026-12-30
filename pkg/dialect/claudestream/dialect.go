@@ -79,5 +79,5 @@ func (*Dialect) Attach(_ context.Context, tr dialect.Transport, cb dialect.Callb
 	if tr.ReadCloser == nil || tr.WriteCloser == nil {
 		return nil, errors.New("claudestream: transport read/write streams must be non-nil")
 	}
-	return newClient(tr, cb, opts), nil
+	return newClient(tr, cb, opts), nil //nolint:contextcheck // Attach ctx scopes attach only; client lifetime ends at Close.
 }

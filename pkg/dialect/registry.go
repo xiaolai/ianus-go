@@ -11,6 +11,9 @@ type Registry struct {
 }
 
 // NewRegistry constructs an immutable Registry from dialects.
+// When multiple dialects share the same DialectID (for example, agy and grok
+// sharing DialectACP), byID retains the first-registered dialect. Use
+// ForProvider as the canonical lookup.
 func NewRegistry(dialects ...Dialect) *Registry {
 	r := &Registry{
 		byID:       make(map[DialectID]Dialect, len(dialects)),
@@ -21,14 +24,18 @@ func NewRegistry(dialects ...Dialect) *Registry {
 		if d == nil {
 			continue
 		}
-		r.byID[d.ID()] = d
+		if _, exists := r.byID[d.ID()]; !exists {
+			r.byID[d.ID()] = d
+		}
 		r.byProvider[d.Provider()] = d
 		r.ordered = append(r.ordered, d)
 	}
 	return r
 }
 
-// Get returns the dialect registered for id.
+// Get returns the first dialect registered for id.
+// When multiple providers share a dialect ID, prefer ForProvider as the
+// canonical lookup.
 func (r *Registry) Get(id DialectID) (Dialect, bool) {
 	if r == nil {
 		return nil, false
@@ -37,7 +44,7 @@ func (r *Registry) Get(id DialectID) (Dialect, bool) {
 	return d, ok
 }
 
-// ForProvider returns the dialect registered for provider p.
+// ForProvider is the canonical lookup returning the dialect registered for provider p.
 func (r *Registry) ForProvider(p Provider) (Dialect, bool) {
 	if r == nil {
 		return nil, false

@@ -18,6 +18,11 @@ const (
 	controlWorkerCount = 4
 )
 
+type turnOutcome struct {
+	res dialect.TurnResult
+	err error
+}
+
 type pendingTurn struct {
 	sessionID          string
 	turnID             string
@@ -25,13 +30,17 @@ type pendingTurn struct {
 	interruptRequested bool
 	abandoned          bool
 	done               bool
+	approvalCtx        context.Context
+	cancelApproval     context.CancelFunc
 	firstOutDone       chan struct{}
-	ch                 chan dialect.TurnResult
+	ch                 chan turnOutcome
 }
 
 type firstOutputTask struct {
-	turnID string
-	done   chan struct{}
+	turnID    string
+	pt        *pendingTurn
+	completed bool
+	done      chan struct{}
 }
 
 type controlTask struct {
@@ -127,11 +136,16 @@ func (c *Client) Initialize(ctx context.Context) (dialect.ServerInfo, error) {
 
 // StartSession binds the logical session ID and returns any session_id already
 // announced by system:init (otherwise req.SessionID until init arrives).
+// Re-starting with the same req.SessionID is idempotent; opening a second
+// distinct session before CloseSession returns dialect.ErrTurnInProgress.
 func (c *Client) StartSession(_ context.Context, req dialect.StartSessionRequest) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return "", dialect.ErrClientClosed
+	}
+	if c.logicalSession != "" && c.logicalSession != req.SessionID {
+		return "", dialect.ErrTurnInProgress
 	}
 	c.logicalSession = req.SessionID
 	if c.nativeSession != "" {
@@ -155,10 +169,8 @@ func (c *Client) CloseSession(_ context.Context, _ string) error {
 
 // StartTurn writes a user NDJSON frame and waits strictly for the result frame.
 func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (dialect.TurnResult, error) {
-	pt := &pendingTurn{
-		sessionID: req.SessionID,
-		turnID:    req.TurnID,
-		ch:        make(chan dialect.TurnResult, 1),
+	if err := ctx.Err(); err != nil {
+		return dialect.TurnResult{}, err
 	}
 
 	c.cancelMu.Lock()
@@ -172,6 +184,14 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		c.mu.Unlock()
 		c.cancelMu.Unlock()
 		return dialect.TurnResult{}, dialect.ErrTurnInProgress
+	}
+	approvalCtx, cancelApproval := context.WithCancel(c.ctx)
+	pt := &pendingTurn{
+		sessionID:      req.SessionID,
+		turnID:         req.TurnID,
+		approvalCtx:    approvalCtx,
+		cancelApproval: cancelApproval,
+		ch:             make(chan turnOutcome, 1),
 	}
 	c.activeTurn = pt
 	if req.SessionID != "" {
@@ -193,21 +213,31 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 	}
 
 	select {
-	case res := <-pt.ch:
+	case out := <-pt.ch:
 		c.waitFirstOutput(ctx, pt)
-		return res, nil
+		return finishOutcome(out)
 	case <-ctx.Done():
 		c.abandonTurn(pt)
 		return dialect.TurnResult{}, ctx.Err()
 	case <-c.closedCh:
 		select {
-		case res := <-pt.ch:
+		case out := <-pt.ch:
 			c.waitFirstOutput(ctx, pt)
-			return res, nil
+			return finishOutcome(out)
 		default:
 			return dialect.TurnResult{Status: "lost", Error: "connection closed"}, dialect.ErrClientClosed
 		}
 	}
+}
+
+func finishOutcome(out turnOutcome) (dialect.TurnResult, error) {
+	if out.err != nil {
+		return out.res, out.err
+	}
+	if out.res.Status == "lost" {
+		return out.res, dialect.ErrClientClosed
+	}
+	return out.res, nil
 }
 
 func (c *Client) sendControlRequest(ctx context.Context, reqID string, body any) (controlResponseBody, error) {

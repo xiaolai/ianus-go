@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
@@ -20,7 +21,7 @@ func (c *Client) readLoop() {
 				c.emitter.ProtocolErr(sid, tid, err, nil)
 				continue
 			}
-			_ = c.shutdown()
+			_ = c.shutdown(errors.Is(err, io.EOF))
 			return
 		}
 
@@ -52,7 +53,7 @@ func (c *Client) dispatch(env inboundEnvelope, raw json.RawMessage) {
 			}
 			c.mu.Unlock()
 			sid, tid := c.sessionAndTurn()
-			c.emitter.Event(activity.LevelL0, activity.KindSessionState, sid, tid, raw, raw)
+			c.emitter.Event(activity.LevelL0, activity.KindSessionState, sid, tid, raw, nil)
 		}
 		// system:ui_invalidate (which can precede system:init under --bare)
 		// and other system subtypes stay safely preserved as L2 raw.
@@ -89,10 +90,10 @@ func (c *Client) dispatch(env inboundEnvelope, raw json.RawMessage) {
 		}
 
 	case "assistant":
-		c.handleAssistant(env, raw)
+		c.handleAssistant(env)
 
 	case "user":
-		c.handleUser(env, raw)
+		c.handleUser(env)
 
 	case "result":
 		c.handleResult(env, raw)
@@ -102,32 +103,38 @@ func (c *Client) dispatch(env inboundEnvelope, raw json.RawMessage) {
 	}
 }
 
-func (c *Client) handleAssistant(env inboundEnvelope, raw json.RawMessage) {
+func (c *Client) handleAssistant(env inboundEnvelope) {
 	var msg messagePayload
-	if err := json.Unmarshal(env.Message, &msg); err != nil || len(msg.Content) == 0 {
+	if err := json.Unmarshal(env.Message, &msg); err != nil {
+		return
+	}
+	sid, tid := c.sessionAndTurn()
+	if hasJSONPayload(msg.Usage) {
+		c.emitter.Event(activity.LevelL1, activity.KindUsageUpdated, sid, tid, msg.Usage, nil)
+	}
+	if len(msg.Content) == 0 {
 		return
 	}
 	var blocks []contentBlock
 	if err := json.Unmarshal(msg.Content, &blocks); err != nil {
 		return
 	}
-	sid, tid := c.sessionAndTurn()
 	for _, blk := range blocks {
 		switch blk.Type {
 		case "text":
 			c.markFirstOutput()
-			c.emitter.Event(activity.LevelL1, activity.KindMessageDelta, sid, tid, blk, raw)
+			c.emitter.Event(activity.LevelL1, activity.KindMessageDelta, sid, tid, blk, nil)
 		case "thinking":
 			c.markFirstOutput()
-			c.emitter.Event(activity.LevelL1, activity.KindThoughtDelta, sid, tid, blk, raw)
+			c.emitter.Event(activity.LevelL1, activity.KindThoughtDelta, sid, tid, blk, nil)
 		case "tool_use":
 			c.markFirstOutput()
-			c.emitter.Event(activity.LevelL1, activity.KindToolStarted, sid, tid, blk, raw)
+			c.emitter.Event(activity.LevelL1, activity.KindToolStarted, sid, tid, blk, nil)
 		}
 	}
 }
 
-func (c *Client) handleUser(env inboundEnvelope, raw json.RawMessage) {
+func (c *Client) handleUser(env inboundEnvelope) {
 	var msg messagePayload
 	if err := json.Unmarshal(env.Message, &msg); err != nil || len(msg.Content) == 0 {
 		return
@@ -153,7 +160,7 @@ func (c *Client) handleUser(env inboundEnvelope, raw json.RawMessage) {
 			IsError:        blk.IsError,
 			ToolUseResult:  env.ToolUseResult,
 			ToolResultMeta: env.ToolResultMeta,
-		}, raw)
+		}, nil)
 	}
 }
 
@@ -186,7 +193,7 @@ func (c *Client) handleControlRequest(task controlTask) {
 		c.writeControlError(task.requestID, "invalid can_use_tool payload")
 		return
 	}
-	sid, tid := c.sessionAndTurn()
+	pt, sid, tid, appCtx, inactive := c.approvalTarget()
 	summary := req.ToolName
 	if req.Description != "" {
 		summary = req.ToolName + ": " + req.Description
@@ -210,16 +217,31 @@ func (c *Client) handleControlRequest(task controlTask) {
 		ToolName:        req.ToolName,
 		Summary:         summary,
 		ToolUseID:       req.ToolUseID,
-	}, task.raw)
+	}, nil)
 
+	if inactive {
+		c.writePermissionDeny(sid, tid, task.requestID, "no active turn")
+		return
+	}
 	if c.cb.Approvals == nil {
 		c.writePermissionDeny(sid, tid, task.requestID, "no approval handler registered")
 		return
 	}
+	if err := appCtx.Err(); err != nil {
+		c.writePermissionDeny(sid, tid, task.requestID, err.Error())
+		return
+	}
 
-	dec, err := c.cb.Approvals.HandleApproval(c.ctx, appReq)
+	dec, err := c.cb.Approvals.HandleApproval(appCtx, appReq)
 	if err != nil {
 		c.writePermissionDeny(sid, tid, task.requestID, err.Error())
+		return
+	}
+	c.mu.Lock()
+	stale := c.activeTurn != pt || pt.done || pt.abandoned
+	c.mu.Unlock()
+	if stale {
+		c.writePermissionDeny(sid, tid, task.requestID, "turn no longer active")
 		return
 	}
 

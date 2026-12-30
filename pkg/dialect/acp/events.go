@@ -30,9 +30,12 @@ func (c *Client) handleNotification(n rpc.IncomingNotification) {
 
 	sid, tid := c.sessionAndTurn(p.SessionID)
 	switch hdr.SessionUpdate {
-	case "user_message_chunk", "compaction_summary_chunk":
+	case "user_message_chunk":
+		// Keep L2 raw frame only; do not emit echoed user text as assistant KindMessageDelta.
+	case "compaction_summary_chunk":
 		c.emitter.Event(activity.LevelL1, activity.KindMessageDelta, sid, tid, p.Update, n.Raw)
 	case "agent_message_chunk":
+		c.recordMessageChunk(p.SessionID, p.Update)
 		c.markFirstOutput(p.SessionID)
 		c.emitter.Event(activity.LevelL1, activity.KindMessageDelta, sid, tid, p.Update, n.Raw)
 	case "agent_thought_chunk":
@@ -51,9 +54,10 @@ func (c *Client) handleNotification(n rpc.IncomingNotification) {
 	case "plan", "plan_update", "plan_removed":
 		c.emitter.Event(activity.LevelL1, activity.KindPlanUpdated, sid, tid, p.Update, n.Raw)
 	case "usage_update":
+		c.recordUsageUpdate(p.SessionID, p.Update)
 		c.emitter.Event(activity.LevelL1, activity.KindUsageUpdated, sid, tid, p.Update, n.Raw)
 	case "available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "compaction_update":
-		c.emitter.Event(activity.LevelL1, activity.KindSessionState, sid, tid, p.Update, n.Raw)
+		c.emitter.Event(activity.LevelL0, activity.KindSessionState, sid, tid, p.Update, n.Raw)
 	default:
 		// Fail open on unknown sessionUpdate variants; L2 raw is already preserved.
 	}
@@ -75,7 +79,7 @@ func (c *Client) handleRequest(ctx context.Context, req rpc.IncomingRequest) (an
 		}
 	}
 
-	sid, tid := c.sessionAndTurn(p.SessionID)
+	ap, sid, tid, promptActive, approvalCtx := c.promptForApproval(p.SessionID)
 	opts := make([]dialect.ApprovalOption, 0, len(p.Options))
 	for _, o := range p.Options {
 		opts = append(opts, dialect.ApprovalOption{
@@ -104,16 +108,27 @@ func (c *Client) handleRequest(ctx context.Context, req rpc.IncomingRequest) (an
 	}{NativeRequestID: appReq.NativeRequestID, Kind: appReq.Kind, Summary: appReq.Summary, Options: appReq.Options}, req.Raw)
 
 	if c.cb.Approvals == nil {
-		return cancelledOutcome(), nil
+		return c.emitCancelledApproval(sid, tid, appReq.NativeRequestID, "no approval handler configured"), nil
+	}
+	if !promptActive || approvalCtx == nil {
+		return c.emitCancelledApproval(sid, tid, appReq.NativeRequestID, "prompt no longer active"), nil
 	}
 
-	dec, err := c.cb.Approvals.HandleApproval(ctx, appReq)
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+	stopApproval := context.AfterFunc(approvalCtx, cancelReq) //nolint:contextcheck // approvalCtx is the per-turn cancellation signal derived from c.ctx; reqCtx inherits ctx
+	defer stopApproval()
+
+	dec, err := c.cb.Approvals.HandleApproval(reqCtx, appReq)
 	if err != nil {
 		c.emitter.Event(activity.LevelL0, activity.KindApprovalRes, sid, tid, struct {
 			NativeRequestID string `json:"native_request_id"`
 			Error           string `json:"error"`
 		}{NativeRequestID: appReq.NativeRequestID, Error: err.Error()}, nil)
 		return cancelledOutcome(), nil //nolint:nilerr // ACP permission failures fail closed with cancelled outcome
+	}
+	if !c.isPromptStillActive(p.SessionID, ap) {
+		return c.emitCancelledApproval(sid, tid, appReq.NativeRequestID, "prompt no longer active"), nil
 	}
 
 	outcome := selectPermissionOutcome(p.Options, dec)
@@ -125,17 +140,46 @@ func (c *Client) handleRequest(ctx context.Context, req rpc.IncomingRequest) (an
 	return outcome, nil
 }
 
+func (c *Client) promptForApproval(nativeID string) (ap *activePrompt, sid, tid string, active bool, approvalCtx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur := c.activePrompts[nativeID]; cur != nil {
+		return cur, cur.sessionID, cur.turnID, !cur.abandoned && !cur.done, cur.approvalCtx
+	}
+	return nil, c.sessions[nativeID], "", false, nil
+}
+
+func (c *Client) isPromptStillActive(nativeID string, ap *activePrompt) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return ap != nil && c.activePrompts[nativeID] == ap && !ap.abandoned && !ap.done
+}
+
+func (c *Client) emitCancelledApproval(sid, tid, reqID, reason string) map[string]any {
+	outcome := cancelledOutcome()
+	c.emitter.Event(activity.LevelL0, activity.KindApprovalRes, sid, tid, struct {
+		NativeRequestID string `json:"native_request_id"`
+		Error           string `json:"error"`
+		Outcome         any    `json:"outcome"`
+	}{NativeRequestID: reqID, Error: reason, Outcome: outcome}, nil)
+	return outcome
+}
+
 func cancelledOutcome() map[string]any {
 	return map[string]any{"outcome": map[string]string{"outcome": "cancelled"}}
 }
 
 func selectPermissionOutcome(options []PermissionOption, dec dialect.ApprovalDecision) map[string]any {
+	if dec.Kind == dialect.ApprovalCancel {
+		return cancelledOutcome()
+	}
 	if dec.OptionID != "" {
 		for _, o := range options {
 			if o.OptionID == dec.OptionID {
 				return map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": o.OptionID}}
 			}
 		}
+		return cancelledOutcome()
 	}
 	var wantKinds []string
 	switch dec.Kind {

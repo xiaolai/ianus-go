@@ -381,18 +381,37 @@ func TestSessionUpdatesPermissionCancelAndStrictMode(t *testing.T) {
 		t.Fatalf("StrictJSONRPC2 malformed count = %d, want 1", malformedCount.Load())
 	}
 
-	var l1Count int
-	var sawDrift bool
+	var l1Count, stateL0Count, stateL1Count, userMsgDeltaCount int
+	var sawDrift, sawUserMsgRaw bool
 	for _, env := range rec.snapshot() {
 		if env.Level == activity.LevelL1 {
 			l1Count++
+		}
+		if env.Kind == activity.KindSessionState {
+			if env.Level == activity.LevelL0 {
+				stateL0Count++
+			} else {
+				stateL1Count++
+			}
+		}
+		if env.Kind == activity.KindMessageDelta && bytes.Contains(env.Raw, []byte("user_message_chunk")) {
+			userMsgDeltaCount++
+		}
+		if env.Level == activity.LevelL2 && bytes.Contains(env.Raw, []byte("user_message_chunk")) {
+			sawUserMsgRaw = true
 		}
 		if env.Level == activity.LevelL2 && bytes.Contains(env.Raw, []byte("future_unknown_variant")) {
 			sawDrift = true
 		}
 	}
-	if l1Count < len(variants) {
-		t.Fatalf("got %d L1 events, want >= %d", l1Count, len(variants))
+	if l1Count != 9 {
+		t.Fatalf("got %d L1 events, want 9 (5 session.state moved to L0, user_message_chunk L2-only)", l1Count)
+	}
+	if stateL0Count != 5 || stateL1Count != 0 {
+		t.Fatalf("KindSessionState levels: L0=%d L1=%d, want L0=5 L1=0", stateL0Count, stateL1Count)
+	}
+	if userMsgDeltaCount != 0 || !sawUserMsgRaw {
+		t.Fatalf("user_message_chunk: KindMessageDelta=%d sawL2Raw=%v, want 0 and true", userMsgDeltaCount, sawUserMsgRaw)
 	}
 	if !sawDrift {
 		t.Fatal("expected unknown sessionUpdate preserved in L2 raw")

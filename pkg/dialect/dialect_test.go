@@ -44,6 +44,9 @@ func TestRegistryLookup(t *testing.T) {
 	if got, ok := reg.Get(dialect.DialectCodexApp); !ok || got.Provider() != dialect.ProviderCodex {
 		t.Fatalf("Get(codexapp) = (%v, %v), want codex", got, ok)
 	}
+	if got, ok := reg.Get(dialect.DialectACP); !ok || got.Provider() != dialect.ProviderAgy {
+		t.Fatalf("Get(acp-v1) = (%v, %v), want first-registered agy", got, ok)
+	}
 	if got, ok := reg.ForProvider(dialect.ProviderAgy); !ok || got.ID() != dialect.DialectACP {
 		t.Fatalf("ForProvider(agy) = (%v, %v), want acp-v1", got, ok)
 	}
@@ -123,5 +126,71 @@ func TestTypedErrorSentinelsAndAdapters(t *testing.T) {
 	dec, err := h.HandleApproval(context.Background(), dialect.ApprovalRequest{Kind: "command_exec"})
 	if err != nil || dec.Kind != dialect.ApprovalDeny || dec.Reason != "command_exec" {
 		t.Fatalf("unexpected approval result: dec=%+v err=%v", dec, err)
+	}
+}
+
+func TestSnakeCaseJSONTags(t *testing.T) {
+	info := dialect.ServerInfo{
+		Name:            "agy",
+		Version:         "1.6.5",
+		ProtocolVersion: "1",
+		Capabilities: dialect.Capabilities{
+			Resume:      true,
+			Fork:        false,
+			Approvals:   true,
+			Interrupt:   true,
+			Streaming:   true,
+			Usage:       true,
+			AuthMethods: []string{"oauth-personal"},
+		},
+		CodexHome:      "/tmp/codex",
+		PlatformFamily: "unix",
+		PlatformOS:     "macos",
+		AuthMethods:    []string{"oauth-personal"},
+		Meta:           json.RawMessage(`{"k":"v"}`),
+	}
+	b, err := json.Marshal(info)
+	if err != nil {
+		t.Fatalf("Marshal ServerInfo: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("Unmarshal ServerInfo: %v", err)
+	}
+	for _, key := range []string{"name", "version", "protocol_version", "capabilities", "codex_home", "platform_family", "platform_os", "auth_methods", "meta"} {
+		if _, ok := m[key]; !ok {
+			t.Fatalf("ServerInfo JSON missing key %q: %s", key, b)
+		}
+	}
+	capsMap, ok := m["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("capabilities is not an object: %s", b)
+	}
+	for _, key := range []string{"resume", "fork", "approvals", "interrupt", "streaming", "usage", "auth_methods"} {
+		if _, ok := capsMap[key]; !ok {
+			t.Fatalf("Capabilities JSON missing key %q: %s", key, b)
+		}
+	}
+
+	res := dialect.TurnResult{
+		Status:            "completed",
+		Summary:           "ok",
+		Error:             "none",
+		StopReason:        "end_turn",
+		Usage:             json.RawMessage(`{"total":1}`),
+		PermissionDenials: json.RawMessage(`[]`),
+	}
+	rb, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("Marshal TurnResult: %v", err)
+	}
+	var rm map[string]any
+	if err := json.Unmarshal(rb, &rm); err != nil {
+		t.Fatalf("Unmarshal TurnResult: %v", err)
+	}
+	for _, key := range []string{"status", "summary", "error", "stop_reason", "usage", "permission_denials"} {
+		if _, ok := rm[key]; !ok {
+			t.Fatalf("TurnResult JSON missing key %q: %s", key, rb)
+		}
 	}
 }

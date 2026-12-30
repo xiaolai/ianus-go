@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/dialect/claudestream"
 )
@@ -247,4 +248,315 @@ func TestOnFirstOutputSyncCancelTurnDoesNotDeadlock(t *testing.T) {
 	if firstCnt.Load() != 1 {
 		t.Fatalf("OnFirstOutput count = %d, want 1", firstCnt.Load())
 	}
+}
+
+func TestPreCanceledStartTurnAndSessionGuards(t *testing.T) {
+	pp := newPipePair()
+	defer pp.closePeer()
+	sc, err := claudestream.New().Attach(context.Background(), pp.client, dialect.Callbacks{}, dialect.AttachOptions{})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer func() { _ = sc.Close() }()
+
+	var wroteUser atomic.Int32
+	go func() {
+		scan := bufio.NewScanner(pp.peerR)
+		for scan.Scan() {
+			if scan.Text() != "" {
+				wroteUser.Add(1)
+			}
+		}
+	}()
+
+	ctx := context.Background()
+	id1, err := sc.StartSession(ctx, dialect.StartSessionRequest{SessionID: "s-1"})
+	if err != nil || id1 != "s-1" {
+		t.Fatalf("StartSession s-1 = (%q, %v)", id1, err)
+	}
+	// Idempotent restart with same ID succeeds.
+	if _, err := sc.StartSession(ctx, dialect.StartSessionRequest{SessionID: "s-1"}); err != nil {
+		t.Fatalf("idempotent StartSession s-1 err = %v", err)
+	}
+	// Second distinct session rejected until CloseSession.
+	if _, err := sc.StartSession(ctx, dialect.StartSessionRequest{SessionID: "s-2"}); !errors.Is(err, dialect.ErrTurnInProgress) {
+		t.Fatalf("distinct StartSession s-2 err = %v, want ErrTurnInProgress", err)
+	}
+	if err := sc.CloseSession(ctx, "s-1"); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if id2, err := sc.StartSession(ctx, dialect.StartSessionRequest{SessionID: "s-2"}); err != nil || id2 != "s-2" {
+		t.Fatalf("StartSession s-2 after CloseSession = (%q, %v)", id2, err)
+	}
+
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if _, err := sc.StartTurn(preCtx, dialect.StartTurnRequest{SessionID: "s-2", TurnID: "t-pre", Prompt: "no"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled StartTurn err = %v, want Canceled", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if wroteUser.Load() != 0 {
+		t.Fatalf("pre-canceled StartTurn wrote %d frames, want 0", wroteUser.Load())
+	}
+}
+
+func TestEOFAfterResultDeliversFirstOutputAndSkipsUncompleted(t *testing.T) {
+	t.Run("completed_before_eof", func(t *testing.T) {
+		pp := newPipePair()
+		var firstOut atomic.Int32
+		sc, err := claudestream.New().Attach(context.Background(), pp.client, dialect.Callbacks{
+			OnFirstOutput: func(turnID string) {
+				if turnID == "t-eof" {
+					firstOut.Add(1)
+				}
+			},
+		}, dialect.AttachOptions{})
+		if err != nil {
+			t.Fatalf("Attach: %v", err)
+		}
+		defer func() { _ = sc.Close() }()
+
+		go func() {
+			scan := bufio.NewScanner(pp.peerR)
+			for scan.Scan() {
+				if json.Valid(scan.Bytes()) {
+					_, _ = io.WriteString(pp.peerW,
+						`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}`+"\n"+
+							`{"type":"result","subtype":"success","is_error":false,"result":"hi","stop_reason":"end_turn"}`+"\n")
+					pp.closePeer()
+					return
+				}
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		res, err := sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-eof", TurnID: "t-eof", Prompt: "go"})
+		if err != nil || res.Status != "completed" {
+			t.Fatalf("StartTurn = (%+v, %v), want completed", res, err)
+		}
+		if firstOut.Load() != 1 {
+			t.Fatalf("OnFirstOutput fired %d times on EOF after result, want 1", firstOut.Load())
+		}
+	})
+
+	t.Run("uncompleted_eof_returns_err_client_closed_and_skips_queued_first_output", func(t *testing.T) {
+		pp := newPipePair()
+		t1Entered := make(chan struct{})
+		releaseT1 := make(chan struct{})
+		var t1Count, t2Count atomic.Int32
+		sc, err := claudestream.New().Attach(context.Background(), pp.client, dialect.Callbacks{
+			OnFirstOutput: func(turnID string) {
+				switch turnID {
+				case "t-1":
+					t1Count.Add(1)
+					close(t1Entered)
+					<-releaseT1
+				case "t-2":
+					t2Count.Add(1)
+				}
+			},
+		}, dialect.AttachOptions{})
+		if err != nil {
+			t.Fatalf("Attach: %v", err)
+		}
+		defer func() { _ = sc.Close() }()
+
+		t2Written := make(chan struct{})
+		go func() {
+			n := 0
+			scan := bufio.NewScanner(pp.peerR)
+			for scan.Scan() {
+				n++
+				if n == 1 {
+					_, _ = io.WriteString(pp.peerW,
+						`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"one"}]}}`+"\n"+
+							`{"type":"result","subtype":"success","is_error":false,"result":"one","stop_reason":"end_turn"}`+"\n")
+					continue
+				}
+				// Wait until t-1 holds firstOutputWorker, queue t-2, then close peer (EOF) before any result.
+				_, _ = io.WriteString(pp.peerW, `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"partial"}]}}`+"\n")
+				time.Sleep(20 * time.Millisecond)
+				pp.closePeer()
+				close(t2Written)
+				return
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		t1Done := make(chan error, 1)
+		go func() {
+			_, terr := sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-lost", TurnID: "t-1", Prompt: "first"})
+			t1Done <- terr
+		}()
+		<-t1Entered
+		// Wait briefly for t-1's result frame to clear activeTurn so t-2 is admitted.
+		var res dialect.TurnResult
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			res, err = sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-lost", TurnID: "t-2", Prompt: "drop"})
+			if errors.Is(err, dialect.ErrTurnInProgress) {
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+			break
+		}
+		<-t2Written
+		close(releaseT1)
+		if t1Err := <-t1Done; t1Err != nil {
+			t.Fatalf("t-1 err = %v", t1Err)
+		}
+		if res.Status != "lost" || !errors.Is(err, dialect.ErrClientClosed) {
+			t.Fatalf("StartTurn on EOF = (%+v, %v), want Status=lost & ErrClientClosed", res, err)
+		}
+		if t1Count.Load() != 1 || t2Count.Load() != 0 {
+			t.Fatalf("OnFirstOutput counts t1=%d t2=%d, want t1=1 t2=0", t1Count.Load(), t2Count.Load())
+		}
+	})
+}
+
+func TestUsageUpdatedAuthErrorAndNoRawAmplification(t *testing.T) {
+	pp := newPipePair()
+	defer pp.closePeer()
+	rec := &sinkRecorder{}
+	var authCB atomic.Bool
+
+	sc, err := claudestream.New().Attach(context.Background(), pp.client, dialect.Callbacks{
+		Sink: rec,
+		OnAuthError: func(p dialect.Provider, err error) {
+			var ae *dialect.AuthError
+			if p == dialect.ProviderClaude && errors.As(err, &ae) && ae.Code == 401 {
+				authCB.Store(true)
+			}
+		},
+	}, dialect.AttachOptions{})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer func() { _ = sc.Close() }()
+
+	go func() {
+		scan := bufio.NewScanner(pp.peerR)
+		for scan.Scan() {
+			var env struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(scan.Bytes(), &env)
+			if env.Type == "user" {
+				_, _ = io.WriteString(pp.peerW, `{"type":"system","subtype":"init","session_id":"ns-1"}`+"\n")
+				_, _ = io.WriteString(pp.peerW, `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"nope"}],"usage":{"input_tokens":7}}}`+"\n")
+				_, _ = io.WriteString(pp.peerW, `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Unauthorized","api_error_status":401,"usage":{"input_tokens":7,"output_tokens":0}}`+"\n")
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-auth", TurnID: "t-auth", Prompt: "go"})
+	if !errors.Is(err, dialect.ErrAuthRequired) || res.Status != "failed" || !authCB.Load() {
+		t.Fatalf("401 result = (%+v, %v, authCB=%v), want Status=failed & ErrAuthRequired & cb=true", res, err, authCB.Load())
+	}
+
+	var usageEvents, l2WithRaw int
+	for _, env := range rec.snapshot() {
+		if env.Kind == activity.KindUsageUpdated {
+			usageEvents++
+		}
+		if env.Level == activity.LevelL2 && len(env.Raw) > 0 {
+			l2WithRaw++
+		} else if (env.Level == activity.LevelL0 || env.Level == activity.LevelL1) && env.Kind != activity.KindDiagnosticStderr && len(env.Raw) > 0 {
+			t.Fatalf("L0/L1 event duplicated Raw bytes: level=%d kind=%s raw=%s", env.Level, env.Kind, env.Raw)
+		}
+	}
+	if usageEvents != 2 {
+		t.Fatalf("usage.updated count = %d, want 2 (assistant + result)", usageEvents)
+	}
+	if l2WithRaw == 0 {
+		t.Fatal("expected L2 raw frames to retain Raw verbatim")
+	}
+}
+
+func TestApprovalContextCanceledAndInactiveTurnDenied(t *testing.T) {
+	pp := newPipePair()
+	defer pp.closePeer()
+	appStarted := make(chan struct{}, 1)
+	appCanceled := make(chan struct{}, 1)
+	denies := make(chan string, 2)
+
+	sc, err := claudestream.New().Attach(context.Background(), pp.client, dialect.Callbacks{
+		Approvals: dialect.ApprovalHandlerFunc(func(ctx context.Context, req dialect.ApprovalRequest) (dialect.ApprovalDecision, error) {
+			if req.NativeRequestID == "req-active" {
+				appStarted <- struct{}{}
+				<-ctx.Done()
+				appCanceled <- struct{}{}
+				return dialect.ApprovalDecision{}, ctx.Err()
+			}
+			t.Errorf("handler invoked for inactive turn: %+v", req)
+			return dialect.ApprovalDecision{Kind: dialect.ApprovalAllowOnce}, nil
+		}),
+	}, dialect.AttachOptions{})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer func() { _ = sc.Close() }()
+
+	userSeen := make(chan struct{}, 1)
+	go func() {
+		scan := bufio.NewScanner(pp.peerR)
+		for scan.Scan() {
+			line := scan.Text()
+			if json.Valid([]byte(line)) {
+				var env struct {
+					Type string `json:"type"`
+				}
+				_ = json.Unmarshal([]byte(line), &env)
+				switch env.Type {
+				case "user":
+					userSeen <- struct{}{}
+				case "control_response":
+					denies <- line
+				}
+			}
+		}
+	}()
+
+	// No active turn -> can_use_tool fails closed without calling handler.
+	_, _ = io.WriteString(pp.peerW, `{"type":"control_request","request_id":"req-idle","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}`+"\n")
+	if d := <-denies; !json.Valid([]byte(d)) || !containsDeny(d) {
+		t.Fatalf("idle approval expected deny, got %s", d)
+	}
+
+	turnCtx, turnCancel := context.WithCancel(context.Background())
+	turnDone := make(chan error, 1)
+	go func() {
+		_, terr := sc.StartTurn(turnCtx, dialect.StartTurnRequest{SessionID: "s-app", TurnID: "t-app", Prompt: "go"})
+		turnDone <- terr
+	}()
+	<-userSeen
+	_, _ = io.WriteString(pp.peerW, `{"type":"control_request","request_id":"req-active","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}`+"\n")
+	<-appStarted
+	turnCancel()
+	if err := <-turnDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("StartTurn err = %v, want Canceled", err)
+	}
+	select {
+	case <-appCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected per-turn approvalCtx canceled on turn abandonment")
+	}
+	if d := <-denies; !containsDeny(d) {
+		t.Fatalf("abandoned approval expected deny, got %s", d)
+	}
+}
+
+func containsDeny(line string) bool {
+	var env struct {
+		Response struct {
+			Response struct {
+				Behavior string `json:"behavior"`
+			} `json:"response"`
+		} `json:"response"`
+	}
+	return json.Unmarshal([]byte(line), &env) == nil && env.Response.Response.Behavior == "deny"
 }
