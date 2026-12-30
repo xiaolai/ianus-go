@@ -1,0 +1,591 @@
+//go:build unix
+
+package ipc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.uber.org/goleak"
+)
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
+type fakeHandler struct {
+	mu          sync.Mutex
+	pingCalls   atomic.Int32
+	lastProbe   ProbeRequest
+	lastCancel  CancelTurnRequest
+	subscribeFn func(ctx context.Context, req SubscribeRequest) (<-chan Event, error)
+}
+
+func (f *fakeHandler) Ping(context.Context) (PingResult, error) {
+	f.pingCalls.Add(1)
+	return PingResult{
+		OK:        true,
+		Version:   "0.2.0-test",
+		PID:       os.Getpid(),
+		Timestamp: 123456789,
+	}, nil
+}
+
+func (f *fakeHandler) ListServers(context.Context) (PSResult, error) {
+	return PSResult{
+		Accounts: []AccountSummary{{
+			AccountID:  "acct-1",
+			Provider:   "codex",
+			Generation: 2,
+			AuthState:  "logged_in",
+			Mode:       "isolated",
+		}},
+		Servers: []ServerSummary{{
+			ServerID:       "srv-1",
+			Dialect:        "codexapp",
+			Provider:       "codex",
+			AccountID:      "acct-1",
+			IsolationScope: "isolated",
+			State:          "ready",
+			PID:            4242,
+			PGID:           4242,
+		}},
+		ActiveLeases:     1,
+		PendingApprovals: 2,
+	}, nil
+}
+
+func (f *fakeHandler) ProbeAccount(_ context.Context, req ProbeRequest) (ProbeResult, error) {
+	f.mu.Lock()
+	f.lastProbe = req
+	f.mu.Unlock()
+	bp := int64(8500)
+	return ProbeResult{
+		Observations: []ProbeObservation{{
+			AccountID:    req.AccountID,
+			Provider:     req.Provider,
+			Scope:        "account",
+			Source:       "cli_json",
+			Availability: "observed",
+			WindowStatus: "available",
+			RemainingBP:  &bp,
+		}},
+	}, nil
+}
+
+func (f *fakeHandler) CancelTurn(_ context.Context, req CancelTurnRequest) (CancelTurnResult, error) {
+	f.mu.Lock()
+	f.lastCancel = req
+	f.mu.Unlock()
+	return CancelTurnResult{TurnID: req.TurnID, Cancelled: true}, nil
+}
+
+func (f *fakeHandler) Subscribe(ctx context.Context, req SubscribeRequest) (<-chan Event, error) {
+	if f.subscribeFn != nil {
+		return f.subscribeFn(ctx, req)
+	}
+	ch := make(chan Event, 2)
+	ch <- Event{Seq: 1, Kind: "turn.started", TurnID: req.TurnID, Level: 0, Redacted: true}
+	ch <- Event{Seq: 2, Kind: "turn.completed", TurnID: req.TurnID, Level: 0, Redacted: true}
+	close(ch)
+	return ch, nil
+}
+
+func shortSocketPath(t *testing.T, name string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ipc-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	p := filepath.Join(dir, name)
+	if len(p) > MaxSocketPathBytes {
+		t.Fatalf("test socket path %d bytes exceeds %d: %s", len(p), MaxSocketPathBytes, p)
+	}
+	return p
+}
+
+func startTestServer(t *testing.T, cfg ServerConfig) (*Server, context.CancelFunc) {
+	t.Helper()
+	srv, err := NewServer(cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := srv.Listen(ctx); err != nil {
+		cancel()
+		t.Fatalf("srv.Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		if err := <-done; err != nil {
+			t.Errorf("srv.Serve: %v", err)
+		}
+	})
+	return srv, cancel
+}
+
+func TestRoundTripMethodsAndPermissions(t *testing.T) {
+	ctx := context.Background()
+	dir, err := os.MkdirTemp("", "ipcp-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(sockDir, 0o755); err != nil { //nolint:gosec // Intentionally loose dir mode to verify tightening to 0700.
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	sockPath := filepath.Join(sockDir, "daemon.sock")
+
+	h := &fakeHandler{}
+	startTestServer(t, ServerConfig{SocketPath: sockPath, Handler: h})
+
+	dirInfo, err := os.Stat(sockDir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("socket dir perm = %o, want 0700", perm)
+	}
+	sockInfo, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatalf("lstat sock: %v", err)
+	}
+	if perm := sockInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("socket file perm = %o, want 0600", perm)
+	}
+
+	cli, err := Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	pingRes, err := cli.Ping(ctx)
+	if err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if !pingRes.OK || pingRes.PID != os.Getpid() {
+		t.Fatalf("unexpected PingResult: %+v", pingRes)
+	}
+
+	psRes, err := cli.PS(ctx)
+	if err != nil {
+		t.Fatalf("PS: %v", err)
+	}
+	if len(psRes.Accounts) != 1 || len(psRes.Servers) != 1 || psRes.ActiveLeases != 1 || psRes.PendingApprovals != 2 {
+		t.Fatalf("unexpected PSResult: %+v", psRes)
+	}
+
+	probeRes, err := cli.Probe(ctx, ProbeRequest{AccountID: "acct-1", Provider: "codex", Cached: true})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if len(probeRes.Observations) != 1 || probeRes.Observations[0].RemainingBP == nil || *probeRes.Observations[0].RemainingBP != 8500 {
+		t.Fatalf("unexpected ProbeResult: %+v", probeRes)
+	}
+
+	cancelRes, err := cli.CancelTurn(ctx, "turn-99")
+	if err != nil {
+		t.Fatalf("CancelTurn: %v", err)
+	}
+	if cancelRes.TurnID != "turn-99" || !cancelRes.Cancelled {
+		t.Fatalf("unexpected CancelTurnResult: %+v", cancelRes)
+	}
+
+	sub, err := cli.Subscribe(ctx, SubscribeRequest{TurnID: "turn-99"})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	var got []Event
+	for msg := range sub.Messages() {
+		if msg.Event != nil {
+			got = append(got, *msg.Event)
+		}
+	}
+	if err := sub.Err(); err != nil {
+		t.Fatalf("sub.Err(): %v", err)
+	}
+	if len(got) != 2 || got[0].Seq != 1 || got[1].Seq != 2 {
+		t.Fatalf("unexpected subscribed events: %+v", got)
+	}
+}
+
+func TestSocketPathValidationSymlinksAndStaleRecovery(t *testing.T) {
+	ctx := context.Background()
+	h := &fakeHandler{}
+
+	// 1. > 103 bytes rejected.
+	longDir, err := os.MkdirTemp("", "ipc-long-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(longDir) })
+	need := (MaxSocketPathBytes + 1) - len(longDir) - 1
+	tooLong := filepath.Join(longDir, strings.Repeat("a", need))
+	if _, err := NewServer(ServerConfig{SocketPath: tooLong, Handler: h}); !errors.Is(err, ErrSocketPathTooLong) {
+		t.Fatalf("NewServer >103B err = %v, want ErrSocketPathTooLong", err)
+	}
+
+	// 2. Symlink socket path rejected.
+	baseDir, err := os.MkdirTemp("", "ipcs-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+	symSock := filepath.Join(baseDir, "link.sock")
+	if err := os.Symlink(filepath.Join(baseDir, "target.sock"), symSock); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	srvSym, err := NewServer(ServerConfig{SocketPath: symSock, Handler: h})
+	if err != nil {
+		t.Fatalf("NewServer symlink: %v", err)
+	}
+	if err := srvSym.Listen(ctx); !errors.Is(err, ErrSymlinkSocket) {
+		t.Fatalf("Listen symlink err = %v, want ErrSymlinkSocket", err)
+	}
+
+	// 3. Existing non-socket regular file rejected and preserved.
+	regPath := filepath.Join(baseDir, "regular.sock")
+	if err := os.WriteFile(regPath, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	srvReg, err := NewServer(ServerConfig{SocketPath: regPath, Handler: h})
+	if err != nil {
+		t.Fatalf("NewServer regular: %v", err)
+	}
+	if err := srvReg.Listen(ctx); !errors.Is(err, ErrNotSocket) {
+		t.Fatalf("Listen regular file err = %v, want ErrNotSocket", err)
+	}
+	if b, err := os.ReadFile(regPath); err != nil || string(b) != "keep" { //nolint:gosec // Test verifies regular file is untouched.
+		t.Fatalf("regular file altered/removed: b=%q err=%v", string(b), err)
+	}
+
+	// 4. Stale dead socket recovered; live socket refused.
+	stalePath := filepath.Join(baseDir, "s.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: stalePath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("ListenUnix stale setup: %v", err)
+	}
+	ln.SetUnlinkOnClose(false)
+	_ = ln.Close()
+
+	startTestServer(t, ServerConfig{SocketPath: stalePath, Handler: h})
+
+	// Second server against live socket must refuse with ErrSocketInUse.
+	srvLive, err := NewServer(ServerConfig{SocketPath: stalePath, Handler: h})
+	if err != nil {
+		t.Fatalf("NewServer live: %v", err)
+	}
+	if err := srvLive.Listen(ctx); !errors.Is(err, ErrSocketInUse) {
+		t.Fatalf("Listen live socket err = %v, want ErrSocketInUse", err)
+	}
+}
+
+func TestPeerUIDMismatchAndOversizedFrameReject(t *testing.T) {
+	ctx := context.Background()
+	h := &fakeHandler{}
+
+	// 1. Peer UID mismatch rejected before reading payload.
+	sockPeer := shortSocketPath(t, "peer.sock")
+	srvPeer, err := NewServer(ServerConfig{SocketPath: sockPeer, Handler: h})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srvPeer.verifyPeer = func(*net.UnixConn) error { return ErrPeerUIDMismatch }
+	srvCtx, cancel := context.WithCancel(ctx)
+	if err := srvPeer.Listen(srvCtx); err != nil {
+		cancel()
+		t.Fatalf("Listen: %v", err)
+	}
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srvPeer.Serve(srvCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = srvPeer.Close()
+		if err := <-srvDone; err != nil {
+			t.Errorf("srvPeer.Serve: %v", err)
+		}
+	})
+
+	cliPeer, err := Dial(ctx, sockPeer)
+	if err != nil {
+		t.Fatalf("Dial peer test: %v", err)
+	}
+	defer func() { _ = cliPeer.Close() }()
+	if _, err := cliPeer.Ping(ctx); err == nil {
+		t.Fatalf("expected Ping error on rejected peer UID")
+	}
+	if h.pingCalls.Load() != 0 {
+		t.Fatalf("expected handler Ping not called on peer UID mismatch, got %d", h.pingCalls.Load())
+	}
+	if err := checkPeerUID(uint32(os.Geteuid() + 1)); !errors.Is(err, ErrPeerUIDMismatch) { //nolint:gosec // Test-only UID+1 comparison.
+		t.Fatalf("checkPeerUID mismatch err = %v, want ErrPeerUIDMismatch", err)
+	}
+
+	// 2. Oversized frame rejected.
+	sockFrame := shortSocketPath(t, "frame.sock")
+	startTestServer(t, ServerConfig{
+		SocketPath:    sockFrame,
+		Handler:       h,
+		MaxFrameBytes: 128,
+	})
+	rawConn, err := net.Dial("unix", sockFrame)
+	if err != nil {
+		t.Fatalf("Dial unix: %v", err)
+	}
+	defer func() { _ = rawConn.Close() }()
+
+	bigParams, _ := json.Marshal(ProbeRequest{AccountID: strings.Repeat("x", 256)})
+	if err := writeNDJSONFrame(rawConn, Request{ID: "1", Method: MethodProbe, Params: bigParams}); err != nil {
+		t.Fatalf("writeNDJSONFrame: %v", err)
+	}
+	framer := NewFramer(rawConn, DefaultMaxFrameBytes, DefaultMaxJSONDepth)
+	rawResp, err := framer.ReadFrame()
+	if err != nil {
+		t.Fatalf("ReadFrame error response: %v", err)
+	}
+	var resp Response
+	if err := json.Unmarshal(rawResp, &resp); err != nil {
+		t.Fatalf("Unmarshal response: %v", err)
+	}
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, ErrFrameTooLarge.Error()) {
+		t.Fatalf("expected ErrFrameTooLarge response, got %+v", resp.Error)
+	}
+}
+
+func TestSlowSubscriberIsolationAndLagNotice(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu   sync.Mutex
+		subs []chan Event
+	)
+	h := &fakeHandler{
+		subscribeFn: func(sCtx context.Context, _ SubscribeRequest) (<-chan Event, error) {
+			ch := make(chan Event, 512)
+			mu.Lock()
+			subs = append(subs, ch)
+			mu.Unlock()
+			go func() {
+				<-sCtx.Done()
+			}()
+			return ch, nil
+		},
+	}
+
+	sockPath := shortSocketPath(t, "sub.sock")
+	startTestServer(t, ServerConfig{
+		SocketPath:      sockPath,
+		Handler:         h,
+		SubscribeBuffer: 16,
+	})
+
+	// Slow raw UDS subscriber: sends subscribe request and deliberately pauses reading
+	// so kernel UDS send buffer + server outbox (cap 16) fill up.
+	slowConn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Dial slowConn: %v", err)
+	}
+	defer func() { _ = slowConn.Close() }()
+	if err := writeNDJSONFrame(slowConn, Request{ID: "slow", Method: MethodEventsSubscribe}); err != nil {
+		t.Fatalf("write slow subscribe: %v", err)
+	}
+
+	// Fast client subscriber via ipc.Client, actively draining in a goroutine.
+	fastCli, err := Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("Dial fastCli: %v", err)
+	}
+	defer func() { _ = fastCli.Close() }()
+	fastSub, err := fastCli.Subscribe(ctx, SubscribeRequest{})
+	if err != nil {
+		t.Fatalf("fastCli.Subscribe: %v", err)
+	}
+	defer func() { _ = fastSub.Close() }()
+
+	type fastResult struct {
+		count  int
+		lagged *LagNotice
+	}
+	fastProgress := make(chan int64, 300)
+	fastDone := make(chan fastResult, 1)
+	go func() {
+		var r fastResult
+		for msg := range fastSub.Messages() {
+			if msg.Lagged != nil && r.lagged == nil {
+				r.lagged = msg.Lagged
+			}
+			if msg.Event != nil {
+				r.count++
+				fastProgress <- msg.Event.Seq
+			}
+		}
+		fastDone <- r
+	}()
+
+	// Wait until both subscriptions are registered.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(subs)
+		mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for 2 subscriptions, got %d", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Stream 200 x 4 KiB events (~800 KiB > kernel UDS buffer + outbox) in small
+	// batches paced by fastCli so fastCli never overflows while slowConn blocks.
+	payload, _ := json.Marshal(map[string]string{"pad": strings.Repeat("p", 4096)})
+	const totalEvents = 200
+	mu.Lock()
+	targets := append([]chan Event(nil), subs...)
+	mu.Unlock()
+	for i := 1; i <= totalEvents; i++ {
+		ev := Event{Seq: int64(i), Kind: "msg.delta", Payload: payload, Redacted: true}
+		for _, ch := range targets {
+			ch <- ev
+		}
+		if i%8 == 0 {
+			for got := int64(0); got < int64(i); {
+				select {
+				case got = <-fastProgress:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("fast subscriber stalled at seq %d/%d", got, i)
+				}
+			}
+		}
+	}
+	for _, ch := range targets {
+		close(ch)
+	}
+
+	// Fast subscriber must receive all 200 events cleanly with zero lag.
+	fastRes := <-fastDone
+	if fastRes.lagged != nil {
+		t.Fatalf("fast subscriber unexpectedly lagged: %+v", fastRes.lagged)
+	}
+	if fastRes.count != totalEvents {
+		t.Fatalf("fast subscriber received %d events, want %d", fastRes.count, totalEvents)
+	}
+
+	// Slow subscriber drains and must observe a LagNotice.
+	slowFramer := NewFramer(slowConn, DefaultMaxFrameBytes, DefaultMaxJSONDepth)
+	var sawLag bool
+	for {
+		raw, err := slowFramer.ReadFrame()
+		if err != nil {
+			break
+		}
+		var resp Response
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("unmarshal slow frame: %v", err)
+		}
+		if resp.Lagged != nil && resp.Lagged.Dropped > 0 {
+			sawLag = true
+		}
+		if resp.Done {
+			break
+		}
+	}
+	if !sawLag {
+		t.Fatalf("expected slow subscriber to receive LagNotice after buffer overflow")
+	}
+}
+
+func TestSubscribeCancelAndSocketPathBoundary(t *testing.T) {
+	ctx := context.Background()
+	h := &fakeHandler{}
+
+	// Exact 103-byte socket path is accepted; 104-byte is rejected.
+	longDir, err := os.MkdirTemp("", "ipc-103-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(longDir) })
+	exactNeed := MaxSocketPathBytes - len(longDir) - 1
+	exactPath := filepath.Join(longDir, strings.Repeat("b", exactNeed))
+	if _, err := NewServer(ServerConfig{SocketPath: exactPath, Handler: h}); err != nil {
+		t.Fatalf("NewServer exact 103B err = %v, want nil", err)
+	}
+
+	// Symlink parent directory rejected.
+	realDir := filepath.Join(longDir, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	symDir := filepath.Join(longDir, "symdir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatalf("Symlink dir: %v", err)
+	}
+	srvSymDir, err := NewServer(ServerConfig{SocketPath: filepath.Join(symDir, "s.sock"), Handler: h})
+	if err != nil {
+		t.Fatalf("NewServer symdir: %v", err)
+	}
+	if err := srvSymDir.Listen(ctx); !errors.Is(err, ErrSymlinkSocket) {
+		t.Fatalf("Listen symlink parent dir err = %v, want ErrSymlinkSocket", err)
+	}
+
+	// Mid-stream sub.Close() cancels handler subscription context cleanly.
+	canceledCh := make(chan struct{})
+	hCancel := &fakeHandler{
+		subscribeFn: func(sCtx context.Context, _ SubscribeRequest) (<-chan Event, error) {
+			ch := make(chan Event, 1)
+			ch <- Event{Seq: 1, Kind: "ready", Redacted: true}
+			go func() {
+				<-sCtx.Done()
+				close(ch)
+				close(canceledCh)
+			}()
+			return ch, nil
+		},
+	}
+	sockPath := shortSocketPath(t, "cancel.sock")
+	startTestServer(t, ServerConfig{SocketPath: sockPath, Handler: hCancel})
+
+	cli, err := Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	sub, err := cli.Subscribe(ctx, SubscribeRequest{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	msg := <-sub.Messages()
+	if msg.Event == nil || msg.Event.Seq != 1 {
+		t.Fatalf("unexpected first message: %+v", msg)
+	}
+	if err := sub.Close(); err != nil {
+		t.Fatalf("sub.Close: %v", err)
+	}
+	select {
+	case <-canceledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for server subscription context cancellation")
+	}
+}
