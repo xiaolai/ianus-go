@@ -1,0 +1,28 @@
+{
+  "type": "system",
+  "subtype": "init",
+  "cwd": "/tmp/ianus-hermetic/work",
+  "session_id": "00000000-0000-0000-0000-000000000010",
+  "tools": [
+    "Task",
+    "AskUserQuestion",
+    "Bash",
+    "Edit",
+    "Read",
+    "Write"
+  ],
+  "mcp_servers": [],
+  "model": "claude-sonnet-4-20250514",
+  "permissionMode": "default",
+  "apiKeySource": "none",
+  "claude_code_version": "2.1.358",
+  "output_style": "default",
+  "analytics_disabled": true,
+  "product_feedback_disabled": true,
+  "served_by_anthropic": false,
+  "uuid": "00000000-0000-0000-0000-000000000011",
+  "sandbox_enabled": false,
+  "original_cwd": "/tmp/ianus-hermetic/work",
+  "additional_directories": [],
+  "written_at": "2026-12-30T00:00:00.000Z"
+}

@@ -1,0 +1,36 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": true,
+        "audio": false,
+        "embeddedContext": true
+      },
+      "sessionCapabilities": {
+        "resume": {},
+        "close": {},
+        "list": {}
+      }
+    },
+    "agentInfo": {
+      "name": "gemini-cli",
+      "version": "0.1.0"
+    },
+    "authMethods": [
+      {
+        "id": "oauth-personal",
+        "name": "Google OAuth",
+        "description": "Log in with Google OAuth"
+      },
+      {
+        "id": "gemini-api-key",
+        "name": "Gemini API key",
+        "description": "Use a Gemini API key"
+      }
+    ]
+  }
+}

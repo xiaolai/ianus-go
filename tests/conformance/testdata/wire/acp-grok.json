@@ -1,0 +1,39 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": true,
+        "audio": false,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true
+      },
+      "sessionCapabilities": {
+        "list": {},
+        "resume": {},
+        "close": {}
+      },
+      "auth": {}
+    },
+    "authMethods": [
+      {
+        "id": "grok.com",
+        "name": "Grok Build",
+        "description": "Sign in with Grok Build"
+      }
+    ],
+    "_meta": {
+      "currentWorkingDirectory": "/tmp/ianus-hermetic/work",
+      "agentVersion": "2.0.31",
+      "agentId": "00000000-0000-0000-0000-000000000001",
+      "agentInstanceId": "00000000-0000-0000-0000-000000000002",
+      "hostname": "hermetic-host.local"
+    }
+  }
+}

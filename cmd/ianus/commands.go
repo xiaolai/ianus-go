@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
@@ -196,12 +197,21 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	checkWire := fs.Bool("check-wire", false, "run read-only CLI version/wire drift checks without opening runtime.db")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("doctor accepts no positional arguments")
+	}
+	if *checkWire {
+		rep := runtime.CheckWire(ctx, runtime.WireCheckOptions{})
+		if *asJSON {
+			return writeJSON(stdout, rep)
+		}
+		printDriftTable(stdout, rep)
+		return nil
 	}
 	resolvedHome, err := resolveRuntimeHome(*home)
 	if err != nil {
@@ -266,6 +276,20 @@ func writeJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
+func printDriftTable(w io.Writer, rep runtime.DriftReport) {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "TARGET\tPROVIDER\tDIALECT\tSTATUS\tEXPECTED\tOBSERVED\tDETAIL")
+	for _, e := range rep.Entries {
+		obs := e.ObservedVersion
+		if obs == "" {
+			obs = "-"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			e.Target, e.Provider, e.Dialect, e.Status, e.ExpectedVersion, obs, e.Detail)
+	}
+	_ = tw.Flush()
+}
+
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor|account|probe|version> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor|account|probe|sync|version> [flags]")
 }
