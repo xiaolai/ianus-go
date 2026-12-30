@@ -5,11 +5,25 @@ package quota
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/quota/model"
 	"github.com/xiaolai/ianus-go/pkg/state"
+)
+
+var (
+	// ErrSymlinkRefused indicates a lock or auth file path resolved through a symlink.
+	ErrSymlinkRefused = errors.New("quota: symlink path refused")
+	// ErrNotRegularFile indicates a lock or auth file path is not a regular file.
+	ErrNotRegularFile = errors.New("quota: path is not a regular file")
+	// ErrLockTimeout indicates AcquireSharedLock could not acquire LOCK_SH before its deadline.
+	ErrLockTimeout = errors.New("quota: shared lock acquisition timed out")
+	// ErrLockUnsupported indicates POSIX flock is unsupported on this platform.
+	ErrLockUnsupported = errors.New("quota: shared flock unsupported on this platform")
+	// ErrFileTooLarge indicates a file exceeded the maximum read size cap.
+	ErrFileTooLarge = errors.New("quota: file exceeds maximum read size")
 )
 
 // Source identifies the ladder tier that produced an Observation.
@@ -129,6 +143,7 @@ type Observation struct {
 	TTL           time.Duration          `json:"ttl"`
 	Stale         bool                   `json:"stale"`
 	Windows       []QuotaWindow          `json:"windows"`
+	Models        []ModelInfo            `json:"models,omitempty"`
 	Balance       *BalanceSnapshot       `json:"balance,omitempty"`
 	Cooldown      *CooldownInfo          `json:"cooldown,omitempty"`
 	AccountStatus *AccountStatusSnapshot `json:"account_status,omitempty"`
@@ -150,12 +165,17 @@ type ModelInfo struct {
 
 // ProbeRequest identifies one target account and timeout policy for a probe.
 type ProbeRequest struct {
-	Account account.Account
-	Profile *account.ResolvedProfile
-	Now     time.Time
-	TTL     time.Duration
-	Timeout time.Duration
-	LowBP   int64
+	Account        account.Account
+	Profile        *account.ResolvedProfile
+	Now            time.Time
+	TTL            time.Duration
+	Timeout        time.Duration
+	LowBP          int64
+	IncludeModels  bool
+	GrokLeaderSock string
+	LockPath       string
+	Env            []string
+	UsePlugin      bool
 }
 
 // Plugin is an opt-in Tier 4 quota probe provider (disabled by default).
