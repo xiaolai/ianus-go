@@ -29,6 +29,14 @@ type Server struct {
 	addr string
 }
 
+// CheckServerSocket validates a Windows pipe path without creating it.
+func CheckServerSocket(_ context.Context, sockPath string) error {
+	if _, err := normalizePipeName(sockPath); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: windows named pipe server loop not yet live-verified", ErrUnsupportedPlatform)
+}
+
 // NewServer fails closed with ErrUnsupportedPlatform on Windows until the
 // Named Pipe framing loop is live-verified on Windows CI.
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -86,6 +94,11 @@ func (c *Client) Probe(context.Context, ProbeRequest) (ProbeResult, error) {
 // CancelTurn returns ErrUnsupportedPlatform on Windows.
 func (c *Client) CancelTurn(context.Context, string) (CancelTurnResult, error) {
 	return CancelTurnResult{}, ErrUnsupportedPlatform
+}
+
+// RunTurn returns ErrUnsupportedPlatform on Windows.
+func (c *Client) RunTurn(context.Context, RunTurnRequest) (RunTurnResult, error) {
+	return RunTurnResult{}, ErrUnsupportedPlatform
 }
 
 // Subscribe returns ErrUnsupportedPlatform on Windows.

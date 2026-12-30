@@ -29,11 +29,29 @@ func validateSocketPath(sockPath string) (string, error) {
 	return absPath, nil
 }
 
+// CheckServerSocket validates a server socket path (length, symlink, existing
+// directory permissions, and existing socket state) strictly read-only without
+// creating directories or modifying filesystem permissions.
+func CheckServerSocket(ctx context.Context, sockPath string) error {
+	absPath, err := validateSocketPath(sockPath)
+	if err != nil {
+		return err
+	}
+	return checkSocketEndpoint(ctx, absPath, false)
+}
+
 func prepareSocketEndpoint(ctx context.Context, absPath string) error {
+	return checkSocketEndpoint(ctx, absPath, true)
+}
+
+func checkSocketEndpoint(ctx context.Context, absPath string, mutate bool) error {
 	dir := filepath.Dir(absPath)
 	dirInfo, err := os.Lstat(dir)
 	switch {
 	case os.IsNotExist(err):
+		if !mutate {
+			return nil
+		}
 		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 			return fmt.Errorf("ipc: mkdir socket dir %s: %w", dir, mkErr)
 		}
@@ -44,7 +62,7 @@ func prepareSocketEndpoint(ctx context.Context, absPath string) error {
 		return fmt.Errorf("ipc: lstat socket dir %s: %w", dir, err)
 	default:
 		if dirInfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: symlink parent directory %s", ErrSymlinkSocket, dir)
+			return fmt.Errorf("%w: symlink parent directory %s (use a non-symlink path such as under $HOME/.codices/run/ or /private/tmp/...)", ErrSymlinkSocket, dir)
 		}
 		if !dirInfo.IsDir() {
 			return fmt.Errorf("%w: parent %s is not a directory", ErrNotSocket, dir)
@@ -52,10 +70,8 @@ func prepareSocketEndpoint(ctx context.Context, absPath string) error {
 		if st, ok := dirInfo.Sys().(*syscall.Stat_t); ok && int64(st.Uid) != int64(os.Geteuid()) {
 			return fmt.Errorf("%w: directory owner %d != %d", ErrPeerUIDMismatch, st.Uid, os.Geteuid())
 		}
-		if dirInfo.Mode().Perm() != 0o700 {
-			if chErr := os.Chmod(dir, 0o700); chErr != nil { //nolint:gosec // Socket directory requires 0o700 owner search bit.
-				return fmt.Errorf("ipc: chmod socket dir %s: %w", dir, chErr)
-			}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			return fmt.Errorf("%w: parent directory %s has mode %04o (expected 0700)", ErrInvalidSocketPath, dir, perm)
 		}
 	}
 
@@ -67,7 +83,7 @@ func prepareSocketEndpoint(ctx context.Context, absPath string) error {
 		return fmt.Errorf("ipc: lstat socket %s: %w", absPath, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: %s", ErrSymlinkSocket, absPath)
+		return fmt.Errorf("%w: %s (use a non-symlink path such as under $HOME/.codices/run/ or /private/tmp/...)", ErrSymlinkSocket, absPath)
 	}
 	if info.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("%w: %s", ErrNotSocket, absPath)
@@ -81,6 +97,9 @@ func prepareSocketEndpoint(ctx context.Context, absPath string) error {
 		return fmt.Errorf("%w: %s", ErrSocketInUse, absPath)
 	}
 	if errors.Is(dialErr, syscall.ECONNREFUSED) || errors.Is(dialErr, syscall.ENOENT) {
+		if !mutate {
+			return nil
+		}
 		if rmErr := os.Remove(absPath); rmErr != nil && !os.IsNotExist(rmErr) {
 			return fmt.Errorf("ipc: remove stale socket %s: %w", absPath, rmErr)
 		}

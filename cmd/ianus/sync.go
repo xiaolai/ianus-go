@@ -114,6 +114,21 @@ func runSyncPreview(ctx context.Context, home, dbPath string, req ianussync.Requ
 }
 
 func runSyncExecute(ctx context.Context, home, dbPath string, req ianussync.Request, asJSON bool, stdout io.Writer) error {
+	// Preflight read-only validation BEFORE opening/creating runtime.db.
+	plan, pErr := ianussync.Preview(ctx, req)
+	if pErr != nil {
+		return pErr
+	}
+	if plan.Conflicts > 0 && !req.Force {
+		if _, statErr := os.Stat(dbPath); errors.Is(statErr, os.ErrNotExist) {
+			res := conflictResultFromPlan(plan)
+			if err := writeSyncResult(stdout, res, asJSON); err != nil {
+				return err
+			}
+			return &exitCodeError{code: 1, err: fmt.Errorf("%w: %d conflicting destination file(s)", ianussync.ErrConflict, plan.Conflicts)}
+		}
+	}
+
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = home
 	cfg.DBPath = dbPath
@@ -126,14 +141,8 @@ func runSyncExecute(ctx context.Context, home, dbPath string, req ianussync.Requ
 
 	res, err := rt.SyncFromNative(ctx, req)
 	if res.Provider != "" {
-		if asJSON {
-			if jErr := writeJSON(stdout, res); jErr != nil {
-				return jErr
-			}
-		} else {
-			_, _ = fmt.Fprintf(stdout, "sync provider=%s account=%s copied=%d updated=%d skipped=%d denied=%d conflicts=%d dest=%s\n",
-				res.Provider, res.AccountID, res.Copied, res.Updated, res.Skipped, res.Denied, res.Conflicts, res.DestRoot)
-			printSyncItemsTable(stdout, res.Items)
+		if wErr := writeSyncResult(stdout, res, asJSON); wErr != nil {
+			return wErr
 		}
 	}
 	if err != nil {
@@ -142,6 +151,29 @@ func runSyncExecute(ctx context.Context, home, dbPath string, req ianussync.Requ
 		}
 		return err
 	}
+	return nil
+}
+
+func conflictResultFromPlan(plan ianussync.Plan) ianussync.Result {
+	return ianussync.Result{
+		Provider:  plan.Provider,
+		AccountID: plan.AccountID,
+		SourceDir: plan.SourceDir,
+		DestRoot:  plan.DestRoot,
+		Skipped:   plan.Skipped,
+		Denied:    plan.Denied,
+		Conflicts: plan.Conflicts,
+		Items:     plan.Items,
+	}
+}
+
+func writeSyncResult(stdout io.Writer, res ianussync.Result, asJSON bool) error {
+	if asJSON {
+		return writeJSON(stdout, res)
+	}
+	_, _ = fmt.Fprintf(stdout, "sync provider=%s account=%s copied=%d updated=%d skipped=%d denied=%d conflicts=%d dest=%s\n",
+		res.Provider, res.AccountID, res.Copied, res.Updated, res.Skipped, res.Denied, res.Conflicts, res.DestRoot)
+	printSyncItemsTable(stdout, res.Items)
 	return nil
 }
 

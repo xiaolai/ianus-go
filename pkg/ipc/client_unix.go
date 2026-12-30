@@ -22,6 +22,7 @@ type Client struct {
 	absPath string
 	cfg     clientConfig
 
+	callMu sync.Mutex
 	mu     sync.Mutex
 	conn   *net.UnixConn
 	framer *Framer
@@ -77,7 +78,7 @@ func dialUnixOwner(ctx context.Context, absPath string, cfg clientConfig) (*net.
 	dir := filepath.Dir(absPath)
 	if dirInfo, err := os.Lstat(dir); err == nil {
 		if dirInfo.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: symlink parent directory %s", ErrSymlinkSocket, dir)
+			return nil, fmt.Errorf("%w: symlink parent directory %s (use a non-symlink path such as under $HOME/.codices/run/ or /private/tmp/...)", ErrSymlinkSocket, dir)
 		}
 	}
 	info, err := os.Lstat(absPath)
@@ -85,7 +86,7 @@ func dialUnixOwner(ctx context.Context, absPath string, cfg clientConfig) (*net.
 		return nil, fmt.Errorf("ipc: stat socket %s: %w", absPath, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", ErrSymlinkSocket, absPath)
+		return nil, fmt.Errorf("%w: %s (use a non-symlink path such as under $HOME/.codices/run/ or /private/tmp/...)", ErrSymlinkSocket, absPath)
 	}
 	if info.Mode()&os.ModeSocket == 0 {
 		return nil, fmt.Errorf("%w: %s", ErrNotSocket, absPath)
@@ -135,11 +136,23 @@ func (c *Client) CancelTurn(ctx context.Context, turnID string) (CancelTurnResul
 	return out, err
 }
 
-func (c *Client) call(ctx context.Context, method string, params any, dst any) error {
+func (c *Client) isClosed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.closed
+}
 
-	if c.closed {
+func (c *Client) call(ctx context.Context, method string, params any, dst any) error {
+	c.callMu.Lock()
+	defer c.callMu.Unlock()
+
+	c.mu.Lock()
+	closed := c.closed
+	conn := c.conn
+	framer := c.framer
+	c.mu.Unlock()
+
+	if closed || conn == nil || framer == nil {
 		return ErrClientClosed
 	}
 	if err := ctx.Err(); err != nil {
@@ -158,24 +171,30 @@ func (c *Client) call(ctx context.Context, method string, params any, dst any) e
 	req := Request{ID: id, Method: method, Params: rawParams}
 
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = c.conn.SetDeadline(deadline)
-		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+		_ = conn.SetDeadline(deadline)
+		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	}
 	stopAfter := context.AfterFunc(ctx, func() {
-		_ = c.conn.Close()
+		_ = conn.Close()
 	})
 	defer stopAfter()
 
-	if err := writeNDJSONFrame(c.conn, req); err != nil {
+	if err := writeNDJSONFrame(conn, req); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if c.isClosed() {
+			return ErrClientClosed
+		}
 		return fmt.Errorf("ipc: write %s request: %w", method, err)
 	}
-	rawResp, err := c.framer.ReadFrame()
+	rawResp, err := framer.ReadFrame()
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if c.isClosed() {
+			return ErrClientClosed
 		}
 		return fmt.Errorf("ipc: read %s response: %w", method, err)
 	}

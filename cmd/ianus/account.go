@@ -21,7 +21,7 @@ func cmdAccount(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		printAccountUsage(stderr)
 		return &exitCodeError{code: 2, err: fmt.Errorf("account requires a subcommand (list|register|logout|quarantine)")}
 	}
-	sub, rest := args[0], args[1:]
+	sub, rest := args[0], args[1:] //nolint:gosec // G602: len(args) > 0 checked above.
 	switch sub {
 	case "list":
 		return cmdAccountList(ctx, rest, stdout, stderr)

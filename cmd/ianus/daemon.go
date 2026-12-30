@@ -2,21 +2,14 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"github.com/xiaolai/ianus-go/pkg/account"
-	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/ipc"
-	"github.com/xiaolai/ianus-go/pkg/quota"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
@@ -73,6 +66,9 @@ func cmdDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	if len(sockPath) > ipc.MaxSocketPathBytes {
 		return fmt.Errorf("daemon socket path %q (%d bytes) exceeds %d-byte limit; pass --socket <short-path>", sockPath, len(sockPath), ipc.MaxSocketPathBytes)
+	}
+	if err := ipc.CheckServerSocket(ctx, sockPath); err != nil {
+		return err
 	}
 
 	cfg := runtime.DefaultConfig()
@@ -137,230 +133,5 @@ func parseIsolationMode(raw string) (state.IsolationMode, error) {
 		return state.IsolationNative, nil
 	default:
 		return 0, fmt.Errorf("invalid mode %q (expected isolated|native)", raw)
-	}
-}
-
-type runtimeIPCHandler struct {
-	rt          *runtime.Runtime
-	defaultMode state.IsolationMode
-}
-
-func (h *runtimeIPCHandler) Ping(_ context.Context) (ipc.PingResult, error) {
-	return ipc.PingResult{
-		OK:        true,
-		Version:   runtime.Version,
-		PID:       os.Getpid(),
-		Timestamp: time.Now().UTC().UnixNano(),
-	}, nil
-}
-
-func (h *runtimeIPCHandler) ListServers(ctx context.Context) (ipc.PSResult, error) {
-	doc, err := h.rt.Doctor(ctx)
-	if err != nil {
-		return ipc.PSResult{}, err
-	}
-	accts := make([]ipc.AccountSummary, 0, len(doc.Accounts))
-	for _, a := range doc.Accounts {
-		accts = append(accts, ipc.AccountSummary{
-			AccountID:  a.AccountID,
-			Provider:   string(a.Provider),
-			Generation: a.Generation,
-			AuthState:  a.AuthState.String(),
-			Mode:       a.Mode.String(),
-		})
-	}
-	srvs := make([]ipc.ServerSummary, 0, len(doc.ActiveServers))
-	for _, s := range doc.ActiveServers {
-		srvs = append(srvs, ipc.ServerSummary{
-			ServerID:        s.ServerID,
-			Dialect:         s.Dialect,
-			Provider:        string(s.Provider),
-			AccountID:       s.AccountID,
-			IsolationScope:  s.IsolationScope,
-			State:           s.State.String(),
-			PID:             s.PID,
-			PGID:            s.PGID,
-			RestartAttempts: s.RestartAttempts,
-			LastError:       s.LastError,
-		})
-	}
-	return ipc.PSResult{
-		Accounts:         accts,
-		Servers:          srvs,
-		ActiveLeases:     len(doc.ActiveLeases),
-		PendingApprovals: doc.PendingApprovals,
-	}, nil
-}
-
-func (h *runtimeIPCHandler) ProbeAccount(ctx context.Context, req ipc.ProbeRequest) (ipc.ProbeResult, error) {
-	var filterMode *state.IsolationMode
-	if strings.TrimSpace(req.Mode) != "" {
-		m, err := parseIsolationMode(req.Mode)
-		if err != nil {
-			return ipc.ProbeResult{}, fmt.Errorf("%w: %w", ipc.ErrInvalidParams, err)
-		}
-		filterMode = &m
-	}
-	var filterProvider account.Provider
-	if strings.TrimSpace(req.Provider) != "" {
-		p := account.Provider(strings.TrimSpace(req.Provider))
-		if !p.Valid() {
-			return ipc.ProbeResult{}, fmt.Errorf("%w: unsupported provider %q", ipc.ErrInvalidParams, req.Provider)
-		}
-		filterProvider = p
-	}
-
-	var accountIDs []string
-	if strings.TrimSpace(req.AccountID) != "" {
-		accountIDs = []string{strings.TrimSpace(req.AccountID)}
-	} else {
-		accts, err := h.rt.ListAccounts(ctx, filterProvider)
-		if err != nil {
-			return ipc.ProbeResult{}, err
-		}
-		for _, a := range accts {
-			if filterMode != nil && a.Mode != *filterMode {
-				continue
-			}
-			accountIDs = append(accountIDs, a.AccountID)
-		}
-	}
-
-	obsOut := make([]ipc.ProbeObservation, 0, len(accountIDs))
-	opts := runtime.ProbeOptions{
-		IncludeModels: req.IncludeModels,
-		NoPersist:     req.NoPersist,
-	}
-	for _, id := range accountIDs {
-		if req.Cached {
-			snaps, err := h.rt.GetQuotaSnapshot(ctx, id)
-			if err != nil {
-				return ipc.ProbeResult{}, err
-			}
-			for _, obs := range snaps {
-				obsOut = append(obsOut, mapProbeObservation(obs))
-			}
-			continue
-		}
-		obs, err := h.rt.ProbeAccount(ctx, id, opts)
-		if err != nil {
-			return ipc.ProbeResult{}, err
-		}
-		obsOut = append(obsOut, mapProbeObservation(obs))
-	}
-	return ipc.ProbeResult{Observations: obsOut}, nil
-}
-
-func mapProbeObservation(obs quota.Observation) ipc.ProbeObservation {
-	out := ipc.ProbeObservation{
-		AccountID:    obs.AccountID,
-		Provider:     string(obs.Provider),
-		Scope:        string(obs.Scope),
-		ScopeKey:     obs.ScopeKey,
-		Source:       string(obs.Source),
-		Availability: string(obs.Availability),
-		Stale:        obs.Stale,
-		LastError:    obs.Error,
-	}
-	if len(obs.Windows) == 1 {
-		out.WindowStatus = string(obs.Windows[0].Status)
-		if obs.Windows[0].RemainingPct != nil {
-			bp := int64(math.Round(*obs.Windows[0].RemainingPct * 100))
-			out.RemainingBP = &bp
-		}
-	}
-	if raw, err := json.Marshal(obs); err == nil {
-		out.Details = raw
-	}
-	return out
-}
-
-func (h *runtimeIPCHandler) CancelTurn(ctx context.Context, req ipc.CancelTurnRequest) (ipc.CancelTurnResult, error) {
-	err := h.rt.CancelTurn(ctx, req.TurnID)
-	if errors.Is(err, runtime.ErrTurnNotFound) {
-		return ipc.CancelTurnResult{TurnID: req.TurnID, Cancelled: false}, nil
-	}
-	if err != nil {
-		return ipc.CancelTurnResult{TurnID: req.TurnID, Cancelled: false}, err
-	}
-	return ipc.CancelTurnResult{TurnID: req.TurnID, Cancelled: true}, nil
-}
-
-func (h *runtimeIPCHandler) Subscribe(ctx context.Context, req ipc.SubscribeRequest) (<-chan ipc.Event, error) {
-	maxLevel := activity.LevelL2
-	if req.MaxLevel != nil {
-		if *req.MaxLevel > uint8(activity.LevelL2) {
-			return nil, fmt.Errorf("%w: invalid max_level %d", ipc.ErrInvalidParams, *req.MaxLevel)
-		}
-		maxLevel = activity.Level(*req.MaxLevel)
-	}
-	var kinds []activity.Kind
-	if len(req.Kinds) > 0 {
-		kinds = make([]activity.Kind, len(req.Kinds))
-		for i, k := range req.Kinds {
-			kinds[i] = activity.Kind(k)
-		}
-	}
-	filter := activity.Filter{
-		ServerID:  req.ServerID,
-		SessionID: req.SessionID,
-		TurnID:    req.TurnID,
-		AccountID: req.AccountID,
-		MaxLevel:  maxLevel,
-		Kinds:     kinds,
-	}
-	hist, sub, err := h.rt.SubscribeFrom(ctx, req.AfterSeq, filter)
-	if err != nil {
-		return nil, err
-	}
-
-	out := make(chan ipc.Event, ipc.DefaultSubscribeBuffer)
-	go func() {
-		defer close(out)
-		defer sub.Close()
-		for _, env := range hist {
-			select {
-			case <-ctx.Done():
-				return
-			case out <- mapActivityEvent(env):
-			}
-		}
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case env, ok := <-sub.Events():
-				if !ok {
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case out <- mapActivityEvent(env):
-				}
-			}
-		}
-	}()
-	return out, nil
-}
-
-func mapActivityEvent(env activity.Envelope) ipc.Event {
-	var ts int64
-	if !env.TS.IsZero() {
-		ts = env.TS.UTC().UnixNano()
-	}
-	return ipc.Event{
-		Seq:       env.Seq,
-		TS:        ts,
-		ServerID:  env.ServerID,
-		SessionID: env.SessionID,
-		TurnID:    env.TurnID,
-		AccountID: env.AccountID,
-		Provider:  env.Provider,
-		Dialect:   env.Dialect,
-		Level:     uint8(env.Level),
-		Kind:      string(env.Kind),
-		Payload:   env.Payload,
-		Redacted:  env.Redacted,
 	}
 }
