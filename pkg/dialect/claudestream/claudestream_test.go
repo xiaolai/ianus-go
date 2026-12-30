@@ -254,6 +254,7 @@ func TestAllowUnknownControlSubtypeSchemaDriftAndOversizedFrame(t *testing.T) {
 				resps[env.Response.RequestID] = scan.Text()
 				if len(resps) == 2 {
 					ctrlOut <- resps
+					_, _ = io.WriteString(pp.peerW, `{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"end_turn"}`+"\n")
 				}
 			}
 			if env.Type == "user" {
@@ -261,7 +262,6 @@ func TestAllowUnknownControlSubtypeSchemaDriftAndOversizedFrame(t *testing.T) {
 				_, _ = io.WriteString(pp.peerW, `{"type":"future_claude_event","data":123}`+"\n")
 				_, _ = io.WriteString(pp.peerW, `{"type":"control_request","request_id":"req-allow","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"/tmp/a"},"tool_use_id":"tu1"}}`+"\n")
 				_, _ = io.WriteString(pp.peerW, `{"type":"control_request","request_id":"req-weird","request":{"subtype":"unknown_future_ctrl"}}`+"\n")
-				_, _ = io.WriteString(pp.peerW, `{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"end_turn"}`+"\n")
 			}
 		}
 	}()

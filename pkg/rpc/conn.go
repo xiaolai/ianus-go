@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -53,9 +54,10 @@ type Conn struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	writeCh    chan writeItem
-	reqQueue   chan inboundTask
-	notifQueue chan notifItem
+	writeCh        chan writeItem
+	reqQueue       chan inboundTask
+	notifQueue     chan notifItem
+	notifWorkerGID atomic.Uint64
 
 	mu         sync.Mutex
 	closing    bool

@@ -20,32 +20,34 @@ type Client struct {
 	clientName string
 	clientVer  string
 
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	cancelMu      sync.Mutex
-	mu            sync.Mutex
-	closed        bool
-	sessions      map[string]string // nativeSessionID -> logical sessionID
-	activePrompts map[string]*activePrompt
-	doneCh        chan struct{}
-	closeOnce     sync.Once
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	cancelMu        sync.Mutex
+	mu              sync.Mutex
+	closed          bool
+	sessions        map[string]string // nativeSessionID -> logical sessionID
+	activePrompts   map[string]*activePrompt
+	taintedSessions map[string]bool
+	doneCh          chan struct{}
+	closeOnce       sync.Once
 }
 
 func newClient(provider dialect.Provider, tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOptions) *Client {
 	name, ver := dialect.ClientIdentity(opts)
 	connCtx, cancel := context.WithCancel(context.Background())
 	c := &Client{
-		provider:      provider,
-		emitter:       dialect.NewEmitter(provider, dialect.DialectACP, cb, opts),
-		cb:            cb,
-		clientName:    name,
-		clientVer:     ver,
-		ctx:           connCtx,
-		cancel:        cancel,
-		sessions:      make(map[string]string),
-		activePrompts: make(map[string]*activePrompt),
-		doneCh:        make(chan struct{}),
+		provider:        provider,
+		emitter:         dialect.NewEmitter(provider, dialect.DialectACP, cb, opts),
+		cb:              cb,
+		clientName:      name,
+		clientVer:       ver,
+		ctx:             connCtx,
+		cancel:          cancel,
+		sessions:        make(map[string]string),
+		activePrompts:   make(map[string]*activePrompt),
+		taintedSessions: make(map[string]bool),
+		doneCh:          make(chan struct{}),
 	}
 
 	c.conn = rpc.NewConn(transportRWC{r: tr.ReadCloser, w: tr.WriteCloser}, rpc.ConnOptions{

@@ -361,13 +361,13 @@ func TestPreCanceledStartTurnResumeAndCloseSession(t *testing.T) {
 		t.Fatalf("tainted thread err = %v, want ErrTurnInProgress", err)
 	}
 
-	// CloseSession with no active turn cleans taintedThreads/abandonedNative/lastCompleted.
+	// CloseSession preserves unresolved taintedThreads until connection replacement
+	// so delayed turn/started frames from the timed-out turn cannot cross-bind.
 	if err := sc.CloseSession(ctx, nativeID); err != nil {
 		t.Fatalf("CloseSession: %v", err)
 	}
-	res, err := sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-life-3", NativeID: nativeID, TurnID: "t-ok", Prompt: "after close"})
-	if err != nil || res.Status != "completed" {
-		t.Fatalf("StartTurn after CloseSession = (%+v, %v), want completed", res, err)
+	if _, err := sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-life-3", NativeID: nativeID, TurnID: "t-still-blocked", Prompt: "after close"}); !errors.Is(err, dialect.ErrTurnInProgress) {
+		t.Fatalf("StartTurn after CloseSession on tainted thread err = %v, want ErrTurnInProgress", err)
 	}
 }
 

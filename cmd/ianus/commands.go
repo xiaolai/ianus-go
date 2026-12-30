@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/activity"
@@ -136,24 +137,39 @@ func streamActivities(ctx context.Context, name string, args []string, stdout, s
 		return err
 	}
 	defer sub.Close()
+	cursor := *after
 	for _, env := range history {
 		if err := printEnvelope(stdout, env, *asJSON); err != nil {
 			return err
+		}
+		if env.Seq > cursor {
+			cursor = env.Seq
 		}
 	}
 	if !follow {
 		return nil
 	}
+	// Poll SQLite by cursor so follow mode observes events committed by other
+	// CLI processes sharing the same runtime home, not just this process's bus.
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case env, ok := <-sub.Events():
-			if !ok {
-				return nil
-			}
-			if err := printEnvelope(stdout, env, *asJSON); err != nil {
+		case <-ticker.C:
+			page, pSub, err := rt.SubscribeFrom(ctx, cursor, filter)
+			if err != nil {
 				return err
+			}
+			pSub.Close()
+			for _, env := range page {
+				if err := printEnvelope(stdout, env, *asJSON); err != nil {
+					return err
+				}
+				if env.Seq > cursor {
+					cursor = env.Seq
+				}
 			}
 		}
 	}

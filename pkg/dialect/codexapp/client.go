@@ -184,15 +184,15 @@ func (c *Client) ResumeSession(ctx context.Context, req dialect.ResumeSessionReq
 }
 
 // CloseSession untracks nativeID locally (codex app-server has no thread/close RPC).
-// Tracking maps for abandoned, completed, and tainted threads are also cleared
-// when no turn is currently active on nativeID.
+// Tracking maps for abandoned and completed turns are cleared when no turn is
+// currently active on nativeID; unresolved taintedThreads stay intact until the
+// connection is replaced so delayed turn/started frames cannot cross-bind.
 func (c *Client) CloseSession(_ context.Context, nativeID string) error {
 	c.mu.Lock()
 	delete(c.sessions, nativeID)
 	if _, active := c.activeTurns[nativeID]; !active {
 		delete(c.lastCompleted, nativeID)
 		delete(c.abandonedNative, nativeID)
-		delete(c.taintedThreads, nativeID)
 	}
 	c.mu.Unlock()
 	return nil

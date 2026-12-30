@@ -77,10 +77,14 @@ func (c *Client) dispatch(env inboundEnvelope, raw json.RawMessage) {
 		}
 
 	case "control_request":
+		c.mu.Lock()
+		turn := c.activeTurn
+		c.mu.Unlock()
 		task := controlTask{
 			requestID: env.RequestID,
 			request:   dialect.CloneRaw(env.Request),
 			raw:       dialect.CloneRaw(raw),
+			turn:      turn,
 		}
 		select {
 		case c.reqQueue <- task:
@@ -194,6 +198,9 @@ func (c *Client) handleControlRequest(task controlTask) {
 		return
 	}
 	pt, sid, tid, appCtx, inactive := c.approvalTarget()
+	if task.turn == nil || task.turn != pt {
+		inactive = true
+	}
 	summary := req.ToolName
 	if req.Description != "" {
 		summary = req.ToolName + ": " + req.Description

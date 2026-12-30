@@ -42,8 +42,22 @@ func (rt *Runtime) stopServer(ctx context.Context, serverID string) error {
 	unlock := rt.lockServerStart(key)
 	defer unlock()
 
+	// Revalidate under the per-key lock so a stale StopServer(A) cannot stop
+	// a replacement server B spawned under the same key (while still allowing
+	// StopServer(A) to clear an exhausted ServerStopped entry for A).
+	matchesPool := false
+	for _, snap := range rt.pool.List() {
+		if snap.Key == key && snap.ServerID == serverID {
+			matchesPool = true
+			break
+		}
+	}
 	rt.mu.Lock()
 	cur := rt.servers[serverID]
+	if cur == nil && !matchesPool {
+		rt.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrServerNotFound, serverID)
+	}
 	if cur != nil {
 		delete(rt.servers, serverID)
 		if rt.serversByKey[key] == cur {
@@ -56,8 +70,10 @@ func (rt *Runtime) stopServer(ctx context.Context, serverID string) error {
 	rt.approvals.FailServer(serverID, approval.ErrServerLost)
 
 	var errs []error
-	if err := rt.pool.Stop(ctx, key); err != nil {
-		errs = append(errs, err)
+	if matchesPool {
+		if err := rt.pool.Stop(ctx, key); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if cur != nil {
 		if err := ignoreClosed(cur.client.Close()); err != nil {

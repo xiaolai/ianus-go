@@ -38,18 +38,18 @@ var (
 
 // Config configures the ianus-go runtime.
 type Config struct {
-	HomeDir         string // defaults to $HOME/.codices
-	DBPath          string // defaults to filepath.Join(HomeDir, "runtime.db")
-	MaxFrameBytes   int
-	MaxJSONDepth    int
-	Clock           state.Clock
-	Backoff         state.BackoffPolicy
-	KillGrace       time.Duration
-	StderrCap       int
-	BusBufferSize   int
-	GOOS            string
-	AgyAppDataRel   string
-	PathEnv         string
+	HomeDir              string // defaults to $HOME/.codices
+	DBPath               string // defaults to filepath.Join(HomeDir, "runtime.db")
+	MaxFrameBytes        int
+	MaxJSONDepth         int
+	Clock                state.Clock
+	Backoff              state.BackoffPolicy
+	KillGrace            time.Duration
+	StderrCap            int
+	BusBufferSize        int
+	GOOS                 string
+	AgyAppDataRel        string
+	PathEnv              string
 	Registry             *dialect.Registry
 	BinaryOverrides      map[account.Provider]string
 	SkipStartupReconcile bool

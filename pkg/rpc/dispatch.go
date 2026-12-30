@@ -168,6 +168,9 @@ func (c *Conn) DrainNotifications(ctx context.Context) error {
 	if c.notifQueue == nil {
 		return nil
 	}
+	if gid, ok := currentGoroutineID(); ok && gid != 0 && gid == c.notifWorkerGID.Load() {
+		return errors.New("rpc: cannot drain notifications from notification worker")
+	}
 	select {
 	case <-c.closedCh:
 		return ErrConnClosed
@@ -198,7 +201,11 @@ func (c *Conn) DrainNotifications(ctx context.Context) error {
 
 func (c *Conn) notifWorker() {
 	gid := c.registerWorker()
-	defer c.unregisterWorker(gid)
+	c.notifWorkerGID.Store(gid)
+	defer func() {
+		c.notifWorkerGID.Store(0)
+		c.unregisterWorker(gid)
+	}()
 	for {
 		select {
 		case <-c.closedCh:

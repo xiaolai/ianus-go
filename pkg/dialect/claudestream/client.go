@@ -47,6 +47,7 @@ type controlTask struct {
 	requestID string
 	request   json.RawMessage
 	raw       json.RawMessage
+	turn      *pendingTurn
 }
 
 // Client drives one attached Claude Code stream-json v1 stdio connection.

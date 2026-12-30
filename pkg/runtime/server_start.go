@@ -180,19 +180,41 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 	}
 
 	att := &attachedServer{key: key, srv: srv, client: client, dialect: d, profile: rp, info: protoInfo}
+	rt.accountEnvMu.RLock()
+	stillValid := true
+	var invalidErr error
+	if curAcct, gErr := rt.store.GetAccount(ctx, rp.Account.AccountID); gErr != nil {
+		stillValid = false
+		invalidErr = gErr
+	} else if curAcct.Generation != rp.Account.Generation || curAcct.Quarantined || curAcct.AuthState != uint8(state.AuthLoggedIn) {
+		stillValid = false
+		invalidErr = state.ErrGenerationMismatch
+	}
 	rt.mu.Lock()
-	if rt.closed {
+	curPool, poolLive := rt.pool.Get(key)
+	isCurrentLive := poolLive && curPool != nil && curPool.ID() == serverID
+	if rt.closed || !stillValid || !isCurrentLive {
 		rt.mu.Unlock()
-		cCtx, cancel := rt.cleanupTimeoutCtx(ctx)
-		_ = rt.pool.Stop(cCtx, key)
-		cancel()
+		rt.accountEnvMu.RUnlock()
+		if isCurrentLive {
+			cCtx, cancel := rt.cleanupTimeoutCtx(ctx)
+			_ = rt.pool.Stop(cCtx, key)
+			cancel()
+		}
 		_ = ignoreClosed(client.Close())
 		_ = rp.CleanupGrokSock()
-		return ServerInfo{}, ErrRuntimeClosed
+		if rt.closed {
+			return ServerInfo{}, ErrRuntimeClosed
+		}
+		if invalidErr != nil {
+			return ServerInfo{}, invalidErr
+		}
+		return ServerInfo{}, ErrServerNotFound
 	}
 	rt.servers[serverID] = att
 	rt.serversByKey[key] = att
 	rt.mu.Unlock()
+	rt.accountEnvMu.RUnlock()
 	return snapshotServer(att), nil
 }
 
