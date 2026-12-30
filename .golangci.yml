@@ -173,6 +173,24 @@ linters:
               desc: "quota/ must not depend on runtime/"
             - pkg: "github.com/xiaolai/ianus-go/pkg/dialect"
               desc: "quota/ must not depend on dialect/"
+        sync-isolation:
+          files:
+            - "**/pkg/sync/*.go"
+            - "**/pkg/sync/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "os/exec"
+              desc: "sync/ must not spawn processes"
+            - pkg: "net/http"
+              desc: "sync/ must not perform network I/O"
+            - pkg: "database/sql"
+              desc: "sync/ must remain storage-free; journal/ owns SQLite"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/proc"
+              desc: "sync/ must not depend on proc/"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/dialect"
+              desc: "sync/ must not depend on dialect/"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/runtime"
+              desc: "sync/ must not depend on runtime/"
   exclusions:
     paths:
       - tests/consumer

@@ -288,58 +288,6 @@ func (s *Store) QuarantineAccountAtomic(ctx context.Context, accountID string, e
 	return saved, fenced, err
 }
 
-// UpsertImportCheckpoint inserts or updates a one-way import checkpoint.
-func (s *Store) UpsertImportCheckpoint(ctx context.Context, rec ImportCheckpointRecord) (ImportCheckpointRecord, error) {
-	if rec.CheckpointID == "" || rec.Provider == "" || rec.AccountID == "" || rec.SourcePathHash == "" {
-		return ImportCheckpointRecord{}, fmt.Errorf("%w: checkpoint_id, provider, account_id, and source_path_hash are required", ErrInvalidInput)
-	}
-	var saved ImportCheckpointRecord
-	err := s.WithTx(ctx, func(tx *Tx) error {
-		rec.UpdatedAt = tx.now
-		_, err := tx.tx.ExecContext(ctx, `
-INSERT INTO import_checkpoints(
-    checkpoint_id, provider, account_id, source_path_hash,
-    cursor_token, items_imported, last_digest, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(checkpoint_id) DO UPDATE SET
-    cursor_token   = excluded.cursor_token,
-    items_imported = excluded.items_imported,
-    last_digest    = excluded.last_digest,
-    updated_at     = excluded.updated_at`,
-			rec.CheckpointID, rec.Provider, rec.AccountID, rec.SourcePathHash,
-			rec.CursorToken, rec.ItemsImported, rec.LastDigest, rec.UpdatedAt,
-		)
-		if err != nil {
-			return mapSQLiteErr(err)
-		}
-		saved = rec
-		return nil
-	})
-	return saved, err
-}
-
-// GetImportCheckpoint retrieves an import checkpoint by ID.
-func (s *Store) GetImportCheckpoint(ctx context.Context, checkpointID string) (ImportCheckpointRecord, error) {
-	if err := s.checkOpen(); err != nil {
-		return ImportCheckpointRecord{}, err
-	}
-	var rec ImportCheckpointRecord
-	err := s.db.QueryRowContext(ctx, `
-SELECT checkpoint_id, provider, account_id, source_path_hash,
-       cursor_token, items_imported, last_digest, updated_at
-FROM import_checkpoints WHERE checkpoint_id = ?`, checkpointID).Scan(
-		&rec.CheckpointID, &rec.Provider, &rec.AccountID, &rec.SourcePathHash,
-		&rec.CursorToken, &rec.ItemsImported, &rec.LastDigest, &rec.UpdatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ImportCheckpointRecord{}, ErrNotFound
-	}
-	if err != nil {
-		return ImportCheckpointRecord{}, fmt.Errorf("journal: get import_checkpoint: %w", err)
-	}
-	return rec, nil
-}
-
 const selectAccountSQL = `
 SELECT account_id, provider, isolation_mode, profile_dir, generation,
        auth_state, identity_digest, quarantined, quarantine_note,

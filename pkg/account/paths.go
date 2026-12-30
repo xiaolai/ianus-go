@@ -311,7 +311,7 @@ func ensureDirTreeNoFollowTracked(base, target string, created *[]string) error 
 	}
 	// If curBase already exists (e.g., /private/tmp or HomeRoot), verify it
 	// without chmodding shared parents; create missing segments with 0o700.
-	if _, statErr := os.Lstat(curBase); statErr == nil {
+	if _, statErr := os.Lstat(curBase); statErr == nil { //nolint:gosec // G703: checking pre-existing ancestor before O_NOFOLLOW verify.
 		if err := verifyDirNoFollow(curBase); err != nil {
 			return err
 		}
@@ -357,7 +357,7 @@ func ensureSegmentsTracked(parent, target string, created *[]string) error {
 func existingCanonicalAncestor(target string) (string, error) {
 	cur := filepath.Clean(target)
 	for {
-		_, err := os.Lstat(cur)
+		_, err := os.Lstat(cur) //nolint:gosec // G703: walking up to existing ancestor path.
 		if err == nil {
 			return cur, nil
 		}
