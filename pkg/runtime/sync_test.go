@@ -26,6 +26,9 @@ func TestRuntimePreviewAndSyncLifecycle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(native, "config.json"), []byte(`{"session_id":"abc-123"}`), 0o600); err != nil {
 		t.Fatalf("write config.json: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(native, "settings.json"), []byte(`{"session_id":"sk-proj-secret1234567890"}`), 0o600); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
 
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = home
@@ -42,24 +45,24 @@ func TestRuntimePreviewAndSyncLifecycle(t *testing.T) {
 		NativeDir: native,
 	}
 
-	// Preview must be read-only and flag literal session_id as secret_canary.
+	// Preview must be read-only, allow harmless session_id, and deny secret values inside session_id.
 	plan, err := rt.PreviewSync(ctx, req)
 	if err != nil {
 		t.Fatalf("PreviewSync: %v", err)
 	}
-	if plan.ToCopy != 1 || plan.Denied != 1 {
+	if plan.ToCopy != 2 || plan.Denied != 1 {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}
 	if _, err := os.Stat(plan.DestRoot); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("PreviewSync created destination directory: %v", err)
 	}
 
-	// Real sync copies AGENTS.md, denies config.json due to kvSecretRe session_id rule.
+	// Real sync copies AGENTS.md + harmless config.json and denies secret-bearing settings.json.
 	res, err := rt.SyncFromNative(ctx, req)
 	if err != nil {
 		t.Fatalf("SyncFromNative: %v", err)
 	}
-	if res.Copied != 1 || res.Denied != 1 {
+	if res.Copied != 2 || res.Denied != 1 {
 		t.Fatalf("unexpected sync result: %+v", res)
 	}
 
@@ -68,7 +71,7 @@ func TestRuntimePreviewAndSyncLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncFromNative re-run: %v", err)
 	}
-	if res2.Copied != 0 || res2.Updated != 0 || res2.Skipped != 1 || res2.Denied != 1 {
+	if res2.Copied != 0 || res2.Updated != 0 || res2.Skipped != 2 || res2.Denied != 1 {
 		t.Fatalf("expected idempotent skip, got %+v", res2)
 	}
 

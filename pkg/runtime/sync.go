@@ -91,9 +91,9 @@ func (a *journalCheckpointAdapter) SaveCheckpoint(ctx context.Context, cp ianuss
 // PreviewSync inspects native files against <HomeRoot>/engines/<provider>/<account_id>/
 // and existing import checkpoints strictly read-only (zero DB mutations, zero dest writes).
 //
-// Caveat: pkg/sync scans file contents via activity.Redactor. Because
-// activity.kvSecretRe matches "session_id:" as a secret key, allowlisted files
-// containing literal `"session_id": "..."` fail closed as deny/secret_canary.
+// Note: harmless non-secret `"session_id"` identifiers are allowed in
+// allowlisted files, while secret patterns or registered literals inside
+// `"session_id"` values still fail closed as deny/secret_canary.
 func (rt *Runtime) PreviewSync(ctx context.Context, req ianussync.Request) (ianussync.Plan, error) {
 	rt.mu.Lock()
 	closed := rt.closed
@@ -112,9 +112,9 @@ func (rt *Runtime) PreviewSync(ctx context.Context, req ianussync.Request) (ianu
 // into <HomeRoot>/engines/<provider>/<account_id>/, recording import checkpoints
 // in SQLite. Returns ErrReadOnlyJournal when the Runtime was opened read-only.
 //
-// Caveat: pkg/sync scans file contents via activity.Redactor. Because
-// activity.kvSecretRe matches "session_id:" as a secret key, allowlisted files
-// containing literal `"session_id": "..."` fail closed as deny/secret_canary.
+// Note: harmless non-secret `"session_id"` identifiers are allowed in
+// allowlisted files, while secret patterns or registered literals inside
+// `"session_id"` values still fail closed as deny/secret_canary.
 func (rt *Runtime) SyncFromNative(ctx context.Context, req ianussync.Request) (ianussync.Result, error) {
 	rt.mu.Lock()
 	closed := rt.closed

@@ -54,7 +54,7 @@ func TestCmdSyncPreviewRealIdempotentConflictForceAndRejections(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
 		t.Fatalf("decode preview JSON: %v raw=%q", err, out.String())
 	}
-	if plan.ToCopy != 1 || plan.Denied != 2 {
+	if plan.ToCopy != 2 || plan.Denied != 1 {
 		t.Fatalf("unexpected preview plan: %+v", plan)
 	}
 	if _, statErr := os.Stat(dbPath); !errors.Is(statErr, os.ErrNotExist) {
@@ -64,7 +64,7 @@ func TestCmdSyncPreviewRealIdempotentConflictForceAndRejections(t *testing.T) {
 		t.Fatalf("sync --preview created home %q: %v", home, statErr)
 	}
 
-	// 2. Real sync copies AGENTS.md and denies both secret canaries.
+	// 2. Real sync copies AGENTS.md + harmless config.json and denies the secret canary.
 	out.Reset()
 	errBuf.Reset()
 	err = runCLI([]string{
@@ -78,7 +78,7 @@ func TestCmdSyncPreviewRealIdempotentConflictForceAndRejections(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
 		t.Fatalf("decode sync JSON: %v raw=%q", err, out.String())
 	}
-	if res.Copied != 1 || res.Denied != 2 {
+	if res.Copied != 2 || res.Denied != 1 {
 		t.Fatalf("unexpected sync result: %+v", res)
 	}
 	if _, statErr := os.Stat(dbPath); statErr != nil {
@@ -95,7 +95,7 @@ func TestCmdSyncPreviewRealIdempotentConflictForceAndRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idempotent sync failed: %v stderr=%q", err, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "copied=0 updated=0 skipped=1 denied=2") {
+	if !strings.Contains(out.String(), "copied=0 updated=0 skipped=2 denied=1") {
 		t.Fatalf("unexpected idempotent output: %q", out.String())
 	}
 
