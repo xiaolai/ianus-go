@@ -15,6 +15,7 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/journal"
 	"github.com/xiaolai/ianus-go/pkg/proc"
+	"github.com/xiaolai/ianus-go/pkg/quota"
 )
 
 // Runtime composes all ianus-go subsystems behind one public headless SDK facade.
@@ -28,9 +29,14 @@ type Runtime struct {
 	leases        *journalLeaseStore
 	pool          *proc.Pool
 	registry      *dialect.Registry
+	prober        *quota.Prober
 	startupReport journal.ReconcileReport
 
 	accountEnvMu   sync.RWMutex
+	passiveMu      sync.Mutex
+	passiveClosed  bool
+	passiveCh      chan passiveQuotaSignal
+	passiveWG      sync.WaitGroup
 	startLocksMu   sync.Mutex
 	startLocks     map[proc.ServerKey]*startLockEntry
 	startWG        sync.WaitGroup
@@ -84,6 +90,17 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		serversByKey:   make(map[proc.ServerKey]*attachedServer),
 		sessionDigests: make(map[string]string),
 		turns:          make(map[string]*activeTurn),
+	}
+	rt.prober = quota.NewProber(cfg.QuotaRunner)
+	rt.prober.Redactor = rt.sanitizeProbeText
+	rt.prober.Clock = rt.now
+	rt.prober.HomeRoot = cfg.HomeDir
+	rt.prober.WarmCodexProbe = rt.warmCodexProbe
+	if cfg.BinaryOverrides != nil {
+		rt.prober.CodexBinary = cfg.BinaryOverrides[account.ProviderCodex]
+		rt.prober.AgyBinary = cfg.BinaryOverrides[account.ProviderAgy]
+		rt.prober.GrokBinary = cfg.BinaryOverrides[account.ProviderGrok]
+		rt.prober.ClaudeBinary = cfg.BinaryOverrides[account.ProviderClaude]
 	}
 	rt.pool = proc.NewPool(proc.PoolConfig{
 		IDPrefix:   fmt.Sprintf("srv-%d", time.Now().UTC().UnixNano()),

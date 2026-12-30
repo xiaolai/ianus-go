@@ -231,6 +231,7 @@ func (rt *Runtime) closeRuntime(ctx context.Context) error {
 		}
 		rt.leases.evictServerID(att.srv.ID())
 	}
+	rt.stopPassiveQuotaWorker()
 	rt.bus.Close()
 	if err := rt.store.Close(); err != nil && firstErr == nil {
 		firstErr = err

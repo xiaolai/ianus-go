@@ -136,6 +136,9 @@ func (rt *Runtime) executeTurn(ctx context.Context, at *activeTurn, prompt, mode
 	})
 	ev, code, msg := classifyTurnOutcome(res, err)
 	bgCtx := context.WithoutCancel(ctx)
+	if hit429, reason := isQuota429TurnOutcome(res, err); hit429 {
+		rt.recordTurnQuota429(bgCtx, at, reason)
+	}
 	var transErr error
 	if ev == state.EvTurnInterruptDone {
 		// StepTurn rejects EvTurnInterruptDone from Running/AwaitingApproval;
