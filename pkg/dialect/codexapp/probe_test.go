@@ -333,3 +333,117 @@ func TestPassiveQuotaSignalNotifications(t *testing.T) {
 		t.Fatalf("expected >= 3 L2 raw.frame envelopes preserved, got %d", rawCount)
 	}
 }
+
+func TestProbeRedactsEmailInRawFramePreservesRPCResult(t *testing.T) {
+	const rawEmail = "user@example.com"
+	pp := newPipePair()
+	defer pp.closePeer()
+
+	rec := &sinkRecorder{}
+	go func() {
+		sc := bufio.NewScanner(pp.peerR)
+		for sc.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+				return
+			}
+			var respObj any
+			switch req.Method {
+			case "account/read":
+				respObj = map[string]any{
+					"account": map[string]any{
+						"type":     "chatgpt",
+						"email":    rawEmail,
+						"planType": "pro",
+					},
+					"email":              rawEmail,
+					"requiresOpenaiAuth": true,
+				}
+			case "account/rateLimits/read":
+				respObj = map[string]any{
+					"rateLimits": map[string]any{
+						"primary": map[string]any{
+							"usedPercent":        15,
+							"windowDurationMins": 300,
+							"resetsAt":           1800000000,
+						},
+					},
+				}
+			default:
+				respObj = map[string]any{"data": []any{}}
+			}
+			b, _ := json.Marshal(map[string]any{"id": req.ID, "result": respObj})
+			_, _ = fmt.Fprintf(pp.peerW, "%s\n", b)
+		}
+	}()
+
+	gotUpdated := make(chan json.RawMessage, 1)
+	sc, err := codexapp.New().Attach(context.Background(), pp.client, dialect.Callbacks{
+		Sink: rec,
+		OnQuotaSignal: func(_ dialect.Provider, method string, raw json.RawMessage) {
+			if method == "account/updated" {
+				gotUpdated <- raw
+			}
+		},
+	}, dialect.AttachOptions{ServerID: "srv-codex", AccountID: "acc-redact"})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	client := sc.(*codexapp.Client)
+	defer func() { _ = client.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	res, err := client.Probe(ctx, false)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if !bytes.Contains(res.AccountRaw, []byte(rawEmail)) {
+		t.Fatalf("Probe AccountRaw lost raw email for identity hashing: %s", res.AccountRaw)
+	}
+
+	acctResp, err := client.AccountRead(ctx, false)
+	if err != nil {
+		t.Fatalf("AccountRead: %v", err)
+	}
+	if !bytes.Contains(acctResp.Account, []byte(rawEmail)) {
+		t.Fatalf("AccountRead lost raw email: %s", acctResp.Account)
+	}
+
+	// Emit account/updated notification containing raw email.
+	if _, err := fmt.Fprintf(pp.peerW, `{"method":"account/updated","params":{"authMode":"chatgpt","email":%q}}`+"\n", rawEmail); err != nil {
+		t.Fatalf("write account/updated: %v", err)
+	}
+	select {
+	case rawSig := <-gotUpdated:
+		if !bytes.Contains(rawSig, []byte(rawEmail)) {
+			t.Fatalf("OnQuotaSignal lost raw email for identity hashing: %s", rawSig)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for account/updated signal")
+	}
+
+	var sawRedacted bool
+	var sawRateLimitNum bool
+	for _, env := range rec.snapshot() {
+		if bytes.Contains(env.Raw, []byte(rawEmail)) || bytes.Contains(env.Payload, []byte(rawEmail)) {
+			t.Fatalf("raw email leaked into activity envelope kind=%s raw=%s payload=%s", env.Kind, env.Raw, env.Payload)
+		}
+		if env.Kind == activity.KindRawFrame && bytes.Contains(env.Raw, []byte(activity.RedactedPlaceholder)) {
+			sawRedacted = true
+		}
+		if env.Kind == activity.KindRawFrame && bytes.Contains(env.Raw, []byte(`"resetsAt":1800000000`)) {
+			sawRateLimitNum = true
+		}
+	}
+	if !sawRedacted {
+		t.Fatal("expected redacted placeholder in L2 raw.frame for account/read & account/updated")
+	}
+	if !sawRateLimitNum {
+		t.Fatal("expected numeric resetsAt preserved in L2 raw.frame")
+	}
+}

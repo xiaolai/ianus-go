@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -200,15 +203,35 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if fs.NArg() != 0 {
 		return fmt.Errorf("doctor accepts no positional arguments")
 	}
-	rt, err := openRuntime(ctx, *home, true)
+	resolvedHome, err := resolveRuntimeHome(*home)
 	if err != nil {
 		return err
 	}
-	defer closeRuntime(ctx, rt)
+	dbPath := filepath.Join(resolvedHome, "runtime.db")
+	var rep runtime.DoctorReport
+	if _, statErr := os.Stat(dbPath); statErr != nil {
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		rep = runtime.EmptyDoctorReport(runtime.Config{
+			HomeDir: resolvedHome,
+			DBPath:  dbPath,
+		})
+	} else {
+		cfg := runtime.DefaultConfig()
+		cfg.HomeDir = resolvedHome
+		cfg.ReadOnly = true
+		cfg.SkipStartupReconcile = true
+		rt, err := runtime.Open(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer closeRuntime(ctx, rt)
 
-	rep, err := rt.Doctor(ctx)
-	if err != nil {
-		return err
+		rep, err = rt.Doctor(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	if *asJSON {
 		return writeJSON(stdout, rep)

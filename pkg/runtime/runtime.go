@@ -68,10 +68,20 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 
 	redactor := activity.NewRedactor()
-	store, err := journal.Open(cfg.DBPath, journal.Options{ //nolint:contextcheck // journal.Open does not take a context
+	jOpts := journal.Options{
 		Clock:  cfg.Clock,
 		Redact: redactor.RedactText,
-	})
+	}
+	var (
+		store *journal.Store
+		err   error
+	)
+	if cfg.ReadOnly {
+		store, err = journal.OpenReadOnly(cfg.DBPath, jOpts) //nolint:contextcheck // journal.OpenReadOnly does not take a context
+		cfg.SkipStartupReconcile = true
+	} else {
+		store, err = journal.Open(cfg.DBPath, jOpts) //nolint:contextcheck // journal.Open does not take a context
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +146,9 @@ func (rt *Runtime) ReconcileStartup(ctx context.Context) (journal.ReconcileRepor
 
 // StartupReport returns the crash reconciliation report captured during Open.
 func (rt *Runtime) StartupReport() journal.ReconcileReport { return rt.startupReport }
+
+// DBUserVersion returns the SQLite PRAGMA user_version observed when opened.
+func (rt *Runtime) DBUserVersion() int { return rt.store.UserVersion() }
 
 // RegisterAccount validates and persists an account, storing any opt-in
 // BackendEnv strictly in memory with immediate redactor registration.

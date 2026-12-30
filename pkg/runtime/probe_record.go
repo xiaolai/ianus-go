@@ -28,7 +28,8 @@ func (rt *Runtime) buildProbeRecordAndObs(
 	merged.Generation = acct.Generation
 	merged.Scope = nonEmptyScope(obs.Scope)
 	merged.TTL = ttl
-	merged.Stale = next.Stale
+	stale := next.Stale || (obsOK && obs.Stale && next.HasSnapshot)
+	merged.Stale = stale
 	if merged.Windows == nil {
 		merged.Windows = []quota.QuotaWindow{}
 	}
@@ -104,7 +105,7 @@ func (rt *Runtime) buildProbeRecordAndObs(
 		FetchedAt:     nonNegInt64(merged.FetchedAt.UTC().UnixNano()),
 		TTLNS:         int64(ttl),
 		HasSnapshot:   next.HasSnapshot,
-		Stale:         next.Stale,
+		Stale:         stale,
 		WindowStatus:  uint8(next.WindowStatus),
 		RemainingBP:   remBP,
 		CooldownUntil: cdu,

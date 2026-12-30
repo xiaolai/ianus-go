@@ -30,18 +30,6 @@ func (rt *Runtime) buildDoctorReport(ctx context.Context) (DoctorReport, error) 
 	if goos == "" {
 		goos = runtime.GOOS
 	}
-	bins := make(map[string]string, 4)
-	for _, p := range []account.Provider{account.ProviderCodex, account.ProviderAgy, account.ProviderGrok, account.ProviderClaude} {
-		name := string(p)
-		if override := rt.cfg.BinaryOverrides[p]; override != "" {
-			name = override
-		}
-		if found, lErr := exec.LookPath(name); lErr == nil {
-			bins[string(p)] = found
-		} else {
-			bins[string(p)] = ""
-		}
-	}
 	return DoctorReport{
 		Version:          Version,
 		HomeDir:          rt.cfg.HomeDir,
@@ -54,6 +42,44 @@ func (rt *Runtime) buildDoctorReport(ctx context.Context) (DoctorReport, error) 
 		ActiveLeases:     leases,
 		PendingApprovals: len(rt.ListPendingApprovals(approval.Filter{})),
 		Capabilities:     account.CapabilityMatrix(),
-		Binaries:         bins,
+		Binaries:         resolveDoctorBinaries(rt.cfg.BinaryOverrides),
 	}, nil
+}
+
+// EmptyDoctorReport builds a read-only doctor snapshot when no runtime.db exists yet.
+func EmptyDoctorReport(cfg Config) DoctorReport {
+	cfg = normalizeConfig(cfg)
+	goos := cfg.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	return DoctorReport{
+		Version:          Version,
+		HomeDir:          cfg.HomeDir,
+		DBPath:           cfg.DBPath,
+		GOOS:             goos,
+		LastSeq:          0,
+		Accounts:         []account.Account{},
+		ActiveServers:    []ServerInfo{},
+		ActiveLeases:     []journal.LeaseRecord{},
+		PendingApprovals: 0,
+		Capabilities:     account.CapabilityMatrix(),
+		Binaries:         resolveDoctorBinaries(cfg.BinaryOverrides),
+	}
+}
+
+func resolveDoctorBinaries(overrides map[account.Provider]string) map[string]string {
+	bins := make(map[string]string, 4)
+	for _, p := range []account.Provider{account.ProviderCodex, account.ProviderAgy, account.ProviderGrok, account.ProviderClaude} {
+		name := string(p)
+		if override := overrides[p]; override != "" {
+			name = override
+		}
+		if found, lErr := exec.LookPath(name); lErr == nil {
+			bins[string(p)] = found
+		} else {
+			bins[string(p)] = ""
+		}
+	}
+	return bins
 }

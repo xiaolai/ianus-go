@@ -107,7 +107,11 @@ func cmdProbeWithRunner(ctx context.Context, args []string, runner quota.Runner,
 	case strings.TrimSpace(*acctID) != "":
 		obs, modes, err = probeSingleAccount(ctx, *home, strings.TrimSpace(*acctID), filterProvider, filterMode, *cached, opts, runner)
 	case filterMode != nil && *filterMode == state.IsolationNative:
-		obs, modes, err = probeEphemeralNative(ctx, filterProvider, opts, runner)
+		var resolvedHome string
+		resolvedHome, err = resolveRuntimeHome(*home)
+		if err == nil {
+			obs, modes, err = probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner)
+		}
 	default:
 		obs, modes, err = probeHomeOrFallback(ctx, *home, filterProvider, filterMode, *cached, opts, runner)
 	}
@@ -140,9 +144,21 @@ func cmdProbeWithRunner(ctx context.Context, args []string, runner quota.Runner,
 	return nil
 }
 
+func resolveRuntimeHome(home string) (string, error) {
+	if strings.TrimSpace(home) != "" {
+		return home, nil
+	}
+	uHome, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(uHome, ".codices"), nil
+}
+
 func openProbeRuntime(ctx context.Context, home string, readOnly bool, runner quota.Runner) (*runtime.Runtime, error) {
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = home
+	cfg.ReadOnly = readOnly
 	cfg.SkipStartupReconcile = readOnly
 	cfg.QuotaRunner = runner
 	return runtime.Open(ctx, cfg)
@@ -157,7 +173,21 @@ func probeSingleAccount(
 	opts runtime.ProbeOptions,
 	runner quota.Runner,
 ) ([]quota.Observation, map[string]string, error) {
-	rt, err := openProbeRuntime(ctx, home, cached || opts.NoPersist, runner)
+	resolvedHome, err := resolveRuntimeHome(home)
+	if err != nil {
+		return nil, nil, err
+	}
+	readOnly := cached || opts.NoPersist
+	if readOnly {
+		dbPath := filepath.Join(resolvedHome, "runtime.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, fmt.Errorf("account %q not found", acctID)
+			}
+			return nil, nil, err
+		}
+	}
+	rt, err := openProbeRuntime(ctx, resolvedHome, readOnly, runner)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -187,6 +217,9 @@ func probeSingleAccount(
 	}
 
 	if cached {
+		if rt.DBUserVersion() < 2 {
+			return []quota.Observation{}, modes, nil
+		}
 		snaps, err := rt.GetQuotaSnapshot(ctx, acctID)
 		return snaps, modes, err
 	}
@@ -206,13 +239,9 @@ func probeHomeOrFallback(
 	opts runtime.ProbeOptions,
 	runner quota.Runner,
 ) ([]quota.Observation, map[string]string, error) {
-	resolvedHome := home
-	if resolvedHome == "" {
-		uHome, err := os.UserHomeDir()
-		if err != nil {
-			return nil, nil, err
-		}
-		resolvedHome = filepath.Join(uHome, ".codices")
+	resolvedHome, err := resolveRuntimeHome(home)
+	if err != nil {
+		return nil, nil, err
 	}
 	dbPath := filepath.Join(resolvedHome, "runtime.db")
 	if _, err := os.Stat(dbPath); err != nil {
@@ -220,7 +249,7 @@ func probeHomeOrFallback(
 			if cached || (filterMode != nil && *filterMode == state.IsolationIsolated) {
 				return []quota.Observation{}, map[string]string{}, nil
 			}
-			return probeEphemeralNative(ctx, filterProvider, opts, runner)
+			return probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner)
 		}
 		return nil, nil, err
 	}
@@ -248,10 +277,13 @@ func probeHomeOrFallback(
 		if cached || (filterMode != nil && *filterMode == state.IsolationIsolated) {
 			return []quota.Observation{}, modes, nil
 		}
-		return probeEphemeralNative(ctx, filterProvider, opts, runner)
+		return probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner)
 	}
 
 	if cached {
+		if rt.DBUserVersion() < 2 {
+			return []quota.Observation{}, modes, nil
+		}
 		var out []quota.Observation
 		for _, a := range filtered {
 			snaps, err := rt.GetQuotaSnapshot(ctx, a.AccountID)
@@ -284,7 +316,7 @@ func probeHomeOrFallback(
 	return out, modes, errors.Join(errs...)
 }
 
-func probeEphemeralNative(ctx context.Context, filterProvider account.Provider, opts runtime.ProbeOptions, runner quota.Runner) ([]quota.Observation, map[string]string, error) {
+func probeEphemeralNative(ctx context.Context, lockHome string, filterProvider account.Provider, opts runtime.ProbeOptions, runner quota.Runner) ([]quota.Observation, map[string]string, error) {
 	tmpDir, err := os.MkdirTemp("", "ianus-probe-ro-*")
 	if err != nil {
 		return nil, nil, err
@@ -294,6 +326,7 @@ func probeEphemeralNative(ctx context.Context, filterProvider account.Provider, 
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = tmpDir
 	cfg.DBPath = filepath.Join(tmpDir, "probe.db")
+	cfg.AgyLockPath = filepath.Join(lockHome, "locks", "agy-auth.lock")
 	cfg.SkipStartupReconcile = true
 	cfg.QuotaRunner = runner
 	rt, err := runtime.Open(ctx, cfg)
