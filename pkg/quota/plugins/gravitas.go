@@ -211,7 +211,7 @@ func parseGravitasAccounts(body []byte, now time.Time, ttl time.Duration, lowBP 
 
 func mapGravitasAuthStatus(status string) state.AuthState {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "active", "logged_in", "authenticated":
+	case "active", "ready", "logged_in", "authenticated":
 		return state.AuthLoggedIn
 	case "expired":
 		return state.AuthExpired

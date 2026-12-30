@@ -185,7 +185,7 @@ func TestGravitasAgyPlugin_LoopbackGuardAndMultiAccountNormalization(t *testing.
 				},
 				{
 					"id":"acct-2","label":"Backup","email":"two@example.com","tier":"",
-					"active":false,"status":"active","freshness":"stale","checkedAt":"2026-12-30T10:00:00Z",
+					"active":false,"status":"ready","freshness":"stale","checkedAt":"2026-12-30T10:00:00Z",
 					"groups":[{"name":"3P","slug":"3p","buckets":[
 						{"id":"3p-5h","name":"3P 5h","window":"5h","remaining_pct":true,"reset_time":"1970-01-01T00:00:00Z"}
 					]}]
@@ -219,8 +219,8 @@ func TestGravitasAgyPlugin_LoopbackGuardAndMultiAccountNormalization(t *testing.
 	if list[1].Windows[0].RemainingPct != nil || list[1].Windows[0].Status != quota.WindowUnknown || list[1].Windows[0].ResetsAt != nil {
 		t.Fatalf("bool remaining_pct / epoch reset collapsed: %+v", list[1].Windows[0])
 	}
-	if !list[1].Stale || list[1].AccountStatus.PlanType != nil {
-		t.Fatalf("acct-2 stale/planType = (%v, %v)", list[1].Stale, list[1].AccountStatus.PlanType)
+	if !list[1].Stale || list[1].AccountStatus.PlanType != nil || list[1].AccountStatus.AuthState != state.AuthLoggedIn {
+		t.Fatalf("acct-2 stale/planType/auth = (%v, %v, %v)", list[1].Stale, list[1].AccountStatus.PlanType, list[1].AccountStatus.AuthState)
 	}
 	if list[0].AccountStatus.IdentityDigest == list[1].AccountStatus.IdentityDigest {
 		t.Fatal("distinct emails produced identical digests")
