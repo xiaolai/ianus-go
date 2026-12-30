@@ -1,8 +1,12 @@
 package activity_test
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 
@@ -66,6 +70,123 @@ func TestSafeDiagnosticTruncationBoundary(t *testing.T) {
 	if !strings.Contains(got, "[RED") {
 		t.Fatalf("expected redaction marker at truncation boundary: %q", got)
 	}
+}
+
+func TestRedactorDynamicSecretsAndEnvelope(t *testing.T) {
+	// Custom DeepSeek / BackendEnv token that does NOT match any static regex.
+	customTok := "ds_custom_9f8e7d6c5b4a3210_opaque"
+	r := activity.NewRedactor()
+	r.RegisterSecret("") // ignored
+	r.RegisterSecret(customTok)
+	r.RegisterSecret(customTok) // idempotent duplicate
+
+	if got := r.RedactText("x-custom-hdr=" + customTok + " ok"); strings.Contains(got, customTok) || !strings.Contains(got, activity.RedactedPlaceholder) {
+		t.Fatalf("RedactText failed to scrub custom token: %q", got)
+	}
+
+	rawBytes := r.RedactBytes([]byte(`{"hdr":"` + customTok + `"}`))
+	if strings.Contains(string(rawBytes), customTok) {
+		t.Fatalf("RedactBytes leaked token: %s", rawBytes)
+	}
+	if r.RedactBytes(nil) != nil {
+		t.Fatal("RedactBytes(nil) should return nil")
+	}
+
+	// Overlapping secrets registered short-first must still scrub longest first.
+	r.RegisterSecret("tok-prefix")
+	r.RegisterSecret("tok-prefix-extended-tail")
+	gotOverlap := r.RedactText("val=tok-prefix-extended-tail!")
+	if gotOverlap != "val=[REDACTED]!" {
+		t.Fatalf("longest-first overlap failed: got %q", gotOverlap)
+	}
+
+	// Secrets resembling part of RedactedPlaceholder remain idempotent.
+	r.RegisterSecret("REDACTED")
+	onceSub := r.RedactText("word REDACTED here")
+	if onceSub != "word [REDACTED] here" {
+		t.Fatalf("expected clean redaction of REDACTED: %q", onceSub)
+	}
+	if twiceSub := r.RedactText(onceSub); twiceSub != onceSub {
+		t.Fatalf("substring of placeholder broke idempotency: %q vs %q", onceSub, twiceSub)
+	}
+
+	// RedactEnvelope scrubs Raw, Payload, Kind, and metadata and sets Redacted=true.
+	env := activity.Envelope{
+		Seq:       7,
+		TS:        time.Unix(1700000000, 0).UTC(),
+		ServerID:  "srv-" + customTok,
+		SessionID: "sess-1",
+		TurnID:    "turn-1",
+		AccountID: "acc-1",
+		Provider:  "claude",
+		Dialect:   "claudestream-v1",
+		Level:     activity.LevelL2,
+		Kind:      activity.Kind("custom." + customTok),
+		Redacted:  false,
+		Payload:   json.RawMessage(`{"msg":"hello ` + customTok + `"}`),
+		Raw:       json.RawMessage(`{"env":{"ANTHROPIC_AUTH_TOKEN":"` + customTok + `"}}`),
+	}
+	redacted := r.RedactEnvelope(env)
+	if !redacted.Redacted {
+		t.Fatal("expected Redacted=true")
+	}
+	for _, field := range []string{
+		redacted.ServerID,
+		string(redacted.Kind),
+		string(redacted.Payload),
+		string(redacted.Raw),
+	} {
+		if strings.Contains(field, customTok) {
+			t.Fatalf("RedactEnvelope leaked secret in %q", field)
+		}
+		if !strings.Contains(field, activity.RedactedPlaceholder) {
+			t.Fatalf("expected placeholder in %q", field)
+		}
+	}
+	// Idempotency on Envelope.
+	twiceEnv := r.RedactEnvelope(redacted)
+	if string(twiceEnv.Raw) != string(redacted.Raw) || twiceEnv.Kind != redacted.Kind {
+		t.Fatalf("RedactEnvelope not idempotent")
+	}
+}
+
+func TestRedactorJSONEscapedAndConcurrent(t *testing.T) {
+	secret := "custom&tok=123456"
+	r := activity.NewRedactor(secret)
+
+	// JSON-escaped ampersand form produced by encoding/json.
+	escapedRaw := json.RawMessage(`{"url":"https://api.test/?k=custom\u0026tok=123456"}`)
+	out := string(r.RedactJSON(escapedRaw))
+	if strings.Contains(out, "123456") || !strings.Contains(out, activity.RedactedPlaceholder) {
+		t.Fatalf("RedactJSON missed JSON-escaped secret: %s", out)
+	}
+
+	// SafeDiagnostic truncation boundary with dynamic token.
+	diag := r.SafeDiagnostic(strings.Repeat("x", 20)+secret+"-end", 24)
+	if strings.Contains(diag, "custom&tok") || strings.Contains(diag, "123456") {
+		t.Fatalf("Redactor.SafeDiagnostic leaked token across boundary: %q", diag)
+	}
+
+	// Concurrent RegisterSecret + RedactText + RedactEnvelope under -race.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			tok := fmt.Sprintf("dyn_conc_%d_99887766", id)
+			for j := range 50 {
+				if j%10 == 0 {
+					r.RegisterSecret(tok)
+				}
+				_ = r.RedactText("hdr=" + tok)
+				_ = r.RedactEnvelope(activity.Envelope{
+					Kind: activity.KindMessageDelta,
+					Raw:  json.RawMessage(`{"t":"` + tok + `"}`),
+				})
+			}
+		}(i)
+	}
+	wg.Wait()
 }
 
 func FuzzRedactText(f *testing.F) {
