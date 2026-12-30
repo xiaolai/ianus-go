@@ -384,42 +384,11 @@ func TestProbeSecretAndEmailRedactionCanary(t *testing.T) {
 }
 
 func TestCodexWarmProbeAndPassiveHooksAnd429Lifecycle(t *testing.T) {
-	// Spawn a tiny POSIX sh fake codex app-server in a temp script to test:
+	// Spawn cross-platform fake codex app-server binaries to test:
 	// 1. Tier 1 warm RPC (client.Probe via WarmCodexProbe)
 	// 2. Tier 3 passive account/rateLimits/updated (including exhaustion -> 429)
 	// 3. Active 0% keeps 429; active 1% clears 429!
-	scriptPath := filepath.Join(t.TempDir(), "fake-codex.sh")
-	script := `#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"fake-codex/0.180.0","codexHome":"/tmp"}}\n' "$id"
-      ;;
-    *'"method":"account/read"'*)
-      id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"account":{"type":"chatgpt","email":"warm.canary@example.com","planType":"pro"},"requiresOpenaiAuth":false}}\n' "$id"
-      ;;
-    *'"method":"account/rateLimits/read"'*)
-      id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":25,"windowDurationMins":300},"secondary":{"usedPercent":10,"windowDurationMins":10080}}}}\n' "$id"
-      ;;
-    *'"method":"thread/start"'*)
-      id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr-1"}}}\n' "$id"
-      ;;
-    *'"method":"turn/start"'*)
-      id=$(echo "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"trn-1","status":"inProgress"}}}\n' "$id"
-      printf '{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":300}}}}\n'
-      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"trn-1","status":"failed","error":{"message":"HTTP 429 rate limit exceeded"}}}}\n'
-      ;;
-  esac
-done
-`
-	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil { //nolint:gosec // G306: executable fake codex script in temp dir
-		t.Fatal(err)
-	}
+	scriptPath := linkOrCopyTestBinary(t, t.TempDir(), fakeCodex25BinName)
 
 	clk := state.NewFakeClock(time.Unix(1767000600, 0).UTC())
 	var agyPct atomic.Int64
@@ -496,17 +465,9 @@ done
 		t.Fatalf("expected persisted QUOTA_429 cooldown, got %+v", snap)
 	}
 
-	// 3. Also test 429 stays at 0% and clears at 1% via fake warm/cold probe on agy:
-	// First check passive signal on codex doesn't leak email, and run 0% -> 1% via
-	// script swap for codex!
-	scriptZero := filepath.Join(t.TempDir(), "fake-codex-0.sh")
-	if err := os.WriteFile(scriptZero, []byte(strings.ReplaceAll(script, `"usedPercent":25`, `"usedPercent":100`)), 0o700); err != nil { //nolint:gosec // G306: executable fake codex script in temp dir
-		t.Fatal(err)
-	}
-	scriptOne := filepath.Join(t.TempDir(), "fake-codex-1.sh")
-	if err := os.WriteFile(scriptOne, []byte(strings.ReplaceAll(script, `"usedPercent":25`, `"usedPercent":99`)), 0o700); err != nil { //nolint:gosec // G306: executable fake codex script in temp dir
-		t.Fatal(err)
-	}
+	// 3. Test 429 stays at 0% and clears at 1% via fake codex binaries.
+	scriptZero := linkOrCopyTestBinary(t, t.TempDir(), fakeCodex100BinName)
+	scriptOne := linkOrCopyTestBinary(t, t.TempDir(), fakeCodex99BinName)
 	_ = rt.StopServer(ctx, srv.ServerID)
 
 	// Re-probe via cold codex 0% -> QUOTA_429 stays active; then 1% -> clears!
@@ -558,5 +519,112 @@ done
 	}
 	if obsOne.Cooldown != nil && obsOne.Cooldown.Kind != model.CooldownNone {
 		t.Fatalf("QUOTA_429 did not clear at 1%%! got %+v", obsOne.Cooldown)
+	}
+}
+
+func TestOlderActiveProbeDoesNotClearNewerHeaderless429Cooldown(t *testing.T) {
+	t100 := time.Unix(1767000100, 0).UTC()
+	clk := state.NewFakeClock(t100)
+	var gateOn atomic.Bool
+	probeStarted := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	runner := funcQuotaRunner{fn: func(_ context.Context, spec quota.RunSpec) (quota.RunResult, error) {
+		if len(spec.Args) > 0 && spec.Args[0] == "usage" {
+			if gateOn.Load() {
+				probeStarted <- struct{}{}
+				<-releaseProbe
+			}
+			return quota.RunResult{ExitCode: 0, Stdout: agyUsageJSON(50)}, nil
+		}
+		return quota.RunResult{ExitCode: 0, Stdout: []byte(`{"loggedIn":true}`)}, nil
+	}}
+
+	rt := openProbeTestRuntime(t, clk, runner, map[account.Provider]string{
+		account.ProviderAgy: newFakeWrapper(t),
+	})
+	ctx := context.Background()
+	acct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "agy-s4-p1-2", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := rt.OpenSession(ctx, runtime.OpenSessionRequest{AccountID: acct.AccountID, CWD: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial observation at t=100 (50% remaining, no cooldown).
+	obs100, err := rt.ProbeAccount(ctx, acct.AccountID, runtime.ProbeOptions{})
+	if err != nil || obs100.ObservedAt == nil || !obs100.ObservedAt.Equal(t100) {
+		t.Fatalf("obs100 = %+v, err=%v", obs100, err)
+	}
+
+	// 2. Active probe starts at t=110 and blocks in flight.
+	clk.Advance(10 * time.Second) // t=110
+	gateOn.Store(true)
+	probeDone := make(chan quota.Observation, 1)
+	probeErr := make(chan error, 1)
+	go func() {
+		obs, pErr := rt.ProbeAccount(ctx, acct.AccountID, runtime.ProbeOptions{})
+		probeErr <- pErr
+		probeDone <- obs
+	}()
+	select {
+	case <-probeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active probe start at t=110")
+	}
+
+	// 3. Headerless HTTP 429 hits at t=120 while ObservedAt remains t=100.
+	clk.Advance(10 * time.Second) // t=120
+	t120 := clk.Now()
+	tRes, _ := rt.RunTurn(ctx, runtime.RunTurnRequest{SessionID: sess.SessionID, Prompt: "HEADERLESS_429"})
+	if tRes.State != state.TurnFailed {
+		t.Fatalf("expected TurnFailed on HEADERLESS_429, got %s", tRes.State.String())
+	}
+	var after429 quota.Observation
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snaps, sErr := rt.GetQuotaSnapshot(ctx, acct.AccountID)
+		if sErr == nil && len(snaps) == 1 && snaps[0].Cooldown != nil && snaps[0].Cooldown.Kind == model.CooldownQuota429 {
+			after429 = snaps[0]
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after429.Cooldown == nil || after429.Cooldown.Kind != model.CooldownQuota429 || after429.Cooldown.Until == nil {
+		t.Fatalf("expected persisted QUOTA_429 cooldown at t=120, got %+v", after429)
+	}
+	if after429.ObservedAt == nil || !after429.ObservedAt.Equal(t100) {
+		t.Fatalf("expected ObservedAt to stay at t=100 after headerless 429, got %v", after429.ObservedAt)
+	}
+	wantUntil := t120.Add(5 * time.Minute)
+
+	// 4. Older active probe (started at t=110) finishes positive (50%) -> MUST preserve cooldown!
+	gateOn.Store(false)
+	close(releaseProbe)
+	if pErr := <-probeErr; pErr != nil {
+		t.Fatalf("in-flight probe err: %v", pErr)
+	}
+	obs110 := <-probeDone
+	if obs110.Cooldown == nil || obs110.Cooldown.Kind != model.CooldownQuota429 || obs110.Cooldown.Until == nil || !obs110.Cooldown.Until.Equal(wantUntil) {
+		t.Fatalf("older probe cleared/altered QUOTA_429 cooldown: got %+v, want until %v", obs110.Cooldown, wantUntil)
+	}
+	snaps, err := rt.GetQuotaSnapshot(ctx, acct.AccountID)
+	if err != nil || len(snaps) != 1 || snaps[0].Cooldown == nil || snaps[0].Cooldown.Kind != model.CooldownQuota429 || !snaps[0].Cooldown.Until.Equal(wantUntil) {
+		t.Fatalf("persisted snapshot lost QUOTA_429 cooldown: %+v err=%v", snaps, err)
+	}
+
+	// 5. Newer active probe (started at t=125 >= t=120) with positive quota DOES clear cooldown.
+	clk.Advance(5 * time.Second) // t=125
+	obs125, err := rt.ProbeAccount(ctx, acct.AccountID, runtime.ProbeOptions{})
+	if err != nil {
+		t.Fatalf("ProbeAccount at t=125: %v", err)
+	}
+	if obs125.Cooldown != nil && obs125.Cooldown.Kind != model.CooldownNone {
+		t.Fatalf("newer positive probe at t=125 did not clear QUOTA_429: %+v", obs125.Cooldown)
 	}
 }

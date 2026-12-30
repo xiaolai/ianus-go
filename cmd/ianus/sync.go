@@ -21,7 +21,7 @@ func cmdSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fs.Usage = func() {
 		_, _ = fmt.Fprintln(fs.Output(), "usage: ianus sync [--preview] --provider <p> --account <id> [--native-dir <dir>] [--force] [--home <dir>] [--db <path>] [--json]")
 		_, _ = fmt.Fprintln(fs.Output(), "one-way non-secret copy: native -> <home>/engines/<provider>/<account_id>/")
-		_, _ = fmt.Fprintln(fs.Output(), `note: activity.kvSecretRe matches "session_id:", so allowlisted files containing literal "session_id": "..." fail closed as deny/secret_canary.`)
+		_, _ = fmt.Fprintln(fs.Output(), `note: harmless "session_id" identifiers are allowed; secret values inside "session_id" fields are still denied.`)
 		fs.PrintDefaults()
 	}
 	preview := fs.Bool("preview", false, "inspect changes strictly read-only (zero DB creation, zero destination writes)")

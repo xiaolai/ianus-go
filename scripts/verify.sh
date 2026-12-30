@@ -53,9 +53,14 @@ echo "[4/8] go test -race -count=1 ./..."
 go test -race -count=1 ./...
 
 if [[ "$FAST" -eq 0 ]]; then
-  echo "[5/8] fuzz smoke (5s each)"
-  go test -run=^$ -fuzz=^FuzzFramer$ -fuzztime=5s ./pkg/rpc
-  go test -run=^$ -fuzz=^FuzzRedactText$ -fuzztime=5s ./pkg/activity
+  echo "[5/8] fuzz smoke (3s each)"
+  go test -run=^$ -fuzz=^FuzzFramer$ -fuzztime=3s ./pkg/rpc
+  go test -run=^$ -fuzz=^FuzzRedactText$ -fuzztime=3s ./pkg/activity
+  go test -run=^$ -fuzz=^FuzzIPCFramer$ -fuzztime=3s ./pkg/ipc
+  go test -run=^$ -fuzz=^FuzzQuotaParsers$ -fuzztime=3s ./pkg/quota
+  go test -run=^$ -fuzz=^FuzzSyncPolicyAndScan$ -fuzztime=3s ./pkg/sync
+  go test -run=^$ -fuzz=^FuzzACPMapper$ -fuzztime=3s ./pkg/dialect/acp
+  go test -run=^$ -fuzz=^FuzzCodexAppMapper$ -fuzztime=3s ./pkg/dialect/codexapp
 else
   echo "[5/8] fuzz smoke skipped (--fast)"
 fi

@@ -142,14 +142,32 @@ func (c *Client) isClosed() bool {
 	return c.closed
 }
 
+func (c *Client) invalidateConn(conn *net.UnixConn) {
+	c.mu.Lock()
+	if c.conn == conn {
+		c.conn, c.framer = nil, nil
+	}
+	c.mu.Unlock()
+	_ = conn.Close()
+}
+
+func (c *Client) failCall(ctx context.Context, conn *net.UnixConn, method, op string, err error) error {
+	c.invalidateConn(conn)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if c.isClosed() {
+		return ErrClientClosed
+	}
+	return fmt.Errorf("ipc: %s %s: %w", op, method, err)
+}
+
 func (c *Client) call(ctx context.Context, method string, params any, dst any) error {
 	c.callMu.Lock()
 	defer c.callMu.Unlock()
 
 	c.mu.Lock()
-	closed := c.closed
-	conn := c.conn
-	framer := c.framer
+	closed, conn, framer := c.closed, c.conn, c.framer
 	c.mu.Unlock()
 
 	if closed || conn == nil || framer == nil {
@@ -174,33 +192,24 @@ func (c *Client) call(ctx context.Context, method string, params any, dst any) e
 		_ = conn.SetDeadline(deadline)
 		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	}
-	stopAfter := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-	})
+	stopAfter := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopAfter()
 
 	if err := writeNDJSONFrame(conn, req); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if c.isClosed() {
-			return ErrClientClosed
-		}
-		return fmt.Errorf("ipc: write %s request: %w", method, err)
+		return c.failCall(ctx, conn, method, "write", err)
 	}
 	rawResp, err := framer.ReadFrame()
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if c.isClosed() {
-			return ErrClientClosed
-		}
-		return fmt.Errorf("ipc: read %s response: %w", method, err)
+		return c.failCall(ctx, conn, method, "read", err)
 	}
 	var resp Response
 	if err := json.Unmarshal(rawResp, &resp); err != nil {
+		c.invalidateConn(conn)
 		return fmt.Errorf("%w: %w", ErrInvalidJSON, err)
+	}
+	if resp.ID != id {
+		c.invalidateConn(conn)
+		return fmt.Errorf("%w: got %q want %q", ErrResponseIDMismatch, resp.ID, id)
 	}
 	if resp.Error != nil {
 		return resp.Error

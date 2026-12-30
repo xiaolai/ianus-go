@@ -50,6 +50,7 @@ var (
 	ErrClientClosed        = errors.New("ipc: client closed")
 	ErrMethodNotFound      = errors.New("ipc: method not found")
 	ErrInvalidParams       = errors.New("ipc: invalid parameters")
+	ErrResponseIDMismatch  = errors.New("ipc: response id mismatch")
 )
 
 // Handler serves local IPC calls without coupling pkg/ipc to pkg/runtime.

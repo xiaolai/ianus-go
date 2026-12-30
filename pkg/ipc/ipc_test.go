@@ -1005,3 +1005,345 @@ func TestTurnRunPipelinedBytesThenDisconnectCancels(t *testing.T) {
 		t.Fatal("timed out waiting for RunTurn cancel after pipelined bytes + disconnect")
 	}
 }
+
+func TestUnaryCallInvalidatesConnOnDeadlineAndIDMismatch(t *testing.T) {
+	// (a) Read deadline expiry invalidates conn so late response cannot bleed into next RPC,
+	// while keeping active subscriptions tracked for cli.Close().
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	hSlow := &fakeHandler{
+		pingFn: func(pCtx context.Context) (PingResult, error) {
+			close(entered)
+			select {
+			case <-release:
+			case <-pCtx.Done():
+			}
+			return PingResult{OK: true, Version: "late"}, nil
+		},
+		subscribeFn: func(sCtx context.Context, _ SubscribeRequest) (<-chan Event, error) {
+			ch := make(chan Event)
+			go func() {
+				<-sCtx.Done()
+				close(ch)
+			}()
+			return ch, nil
+		},
+	}
+	sockSlow := shortSocketPath(t, "dl.sock")
+	startTestServer(t, ServerConfig{SocketPath: sockSlow, Handler: hSlow})
+
+	cli, err := Dial(context.Background(), sockSlow, WithDialTimeout(2*time.Second), WithMaxFrameBytes(64<<10), WithMaxJSONDepth(16))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	sub, err := cli.Subscribe(context.Background(), SubscribeRequest{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer dlCancel()
+	if _, err := cli.Ping(dlCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed-out Ping err = %v, want context.DeadlineExceeded", err)
+	}
+	<-entered
+	releaseOnce.Do(func() { close(release) })
+	if _, err := cli.Ping(context.Background()); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("follow-up Ping after deadline expiry err = %v, want ErrClientClosed", err)
+	}
+	if err := cli.Close(); err != nil {
+		t.Fatalf("cli.Close: %v", err)
+	}
+	select {
+	case _, ok := <-sub.Messages():
+		if ok {
+			t.Fatal("expected subscription channel closed after cli.Close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("subscription was not closed by cli.Close after unary invalidation")
+	}
+
+	// (b) Mismatched response ID, invalid JSON, and RPCError.
+	for _, tc := range []struct {
+		name      string
+		reply     string
+		wantErr   error
+		wantClose bool
+	}{
+		{name: "mismatch_id", reply: `{"id":"999","result":{"ok":true}}` + "\n", wantErr: ErrResponseIDMismatch, wantClose: true},
+		{name: "invalid_json", reply: "{bad}\n", wantErr: ErrInvalidJSON, wantClose: true},
+		{name: "rpc_error", reply: `{"id":"1","error":{"code":"boom","message":"nope"}}` + "\n", wantClose: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := shortSocketPath(t, tc.name+".sock")
+			ln, lErr := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+			if lErr != nil {
+				t.Fatalf("ListenUnix: %v", lErr)
+			}
+			ln.SetUnlinkOnClose(true)
+			t.Cleanup(func() { _ = ln.Close() })
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				c, aErr := ln.AcceptUnix()
+				if aErr != nil {
+					return
+				}
+				defer func() { _ = c.Close() }()
+				fr := NewFramer(c, 4096, 8)
+				_, _ = fr.ReadFrame()
+				_, _ = c.Write([]byte(tc.reply))
+				_, _ = fr.ReadFrame()
+			}()
+
+			cl, dErr := Dial(context.Background(), sock)
+			if dErr != nil {
+				t.Fatalf("Dial: %v", dErr)
+			}
+			defer func() { _ = cl.Close() }()
+
+			_, pErr := cl.Ping(context.Background())
+			if tc.wantErr != nil {
+				if !errors.Is(pErr, tc.wantErr) {
+					t.Fatalf("Ping err = %v, want %v", pErr, tc.wantErr)
+				}
+			} else {
+				var rpcErr *RPCError
+				if !errors.As(pErr, &rpcErr) || rpcErr.Code != "boom" {
+					t.Fatalf("Ping err = %v, want RPCError(boom)", pErr)
+				}
+			}
+			if tc.wantClose {
+				if _, err := cl.Ping(context.Background()); !errors.Is(err, ErrClientClosed) {
+					t.Fatalf("expected invalidated conn (ErrClientClosed), got %v", err)
+				}
+			}
+			_ = cl.Close()
+			<-srvDone
+		})
+	}
+}
+
+func TestServerFatalAcceptCancelsAndClosesActiveConns(t *testing.T) {
+	subCanceled := make(chan struct{})
+	h := &fakeHandler{
+		subscribeFn: func(sCtx context.Context, _ SubscribeRequest) (<-chan Event, error) {
+			ch := make(chan Event, 1)
+			ch <- Event{Seq: 1, Kind: "ready", Redacted: true}
+			go func() {
+				<-sCtx.Done()
+				close(ch)
+				close(subCanceled)
+			}()
+			return ch, nil
+		},
+	}
+
+	sock := shortSocketPath(t, "fatal.sock")
+	srv, err := NewServer(ServerConfig{SocketPath: sock, Handler: h})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if srv.Addr() != sock {
+		t.Fatalf("Addr() = %q, want %q", srv.Addr(), sock)
+	}
+
+	fatalErr := errors.New("synthetic fatal accept failure")
+	triggerFatal := make(chan struct{})
+	var accepts atomic.Int32
+	srv.acceptConn = func(ln *net.UnixListener) (*net.UnixConn, error) {
+		if accepts.Add(1) <= 2 {
+			return ln.AcceptUnix()
+		}
+		<-triggerFatal
+		return nil, fatalErr
+	}
+
+	ctx := context.Background()
+	if err := srv.Listen(ctx); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	serveErrCh := make(chan error, 1)
+	go func() { serveErrCh <- srv.Serve(ctx) }()
+
+	// Client 1 stays completely idle; client 2 holds an active subscription.
+	idleCli, err := Dial(ctx, sock)
+	if err != nil {
+		t.Fatalf("Dial idle: %v", err)
+	}
+	defer func() { _ = idleCli.Close() }()
+	sub, err := idleCli.Subscribe(ctx, SubscribeRequest{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+	if msg := <-sub.Messages(); msg.Event == nil || msg.Event.Seq != 1 {
+		close(triggerFatal)
+		t.Fatalf("expected initial ready event, got %+v", msg)
+	}
+	close(triggerFatal)
+
+	select {
+	case sErr := <-serveErrCh:
+		if !errors.Is(sErr, fatalErr) {
+			t.Fatalf("Serve err = %v, want %v", sErr, fatalErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve hung on fatal accept error waiting for active connections")
+	}
+
+	select {
+	case <-subCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("subscribe handler context was not canceled on fatal accept error")
+	}
+
+	if _, err := idleCli.Ping(ctx); err == nil {
+		t.Fatal("expected idle client connection closed on fatal accept error")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close after fatal accept: %v", err)
+	}
+}
+
+func TestIPCErrorPathsAndCoverage(t *testing.T) {
+	ctx := context.Background()
+	base, err := os.MkdirTemp("", "ipccov-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	// CheckServerSocket on missing dir is read-only (does not create dir).
+	missingDir := filepath.Join(base, "absent")
+	if err := CheckServerSocket(ctx, filepath.Join(missingDir, "d.sock")); err != nil {
+		t.Fatalf("CheckServerSocket absent dir: %v", err)
+	}
+	if _, statErr := os.Stat(missingDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("CheckServerSocket mutated filesystem: %v", statErr)
+	}
+
+	// Dial validation errors: symlink, regular file, missing socket.
+	symSock := filepath.Join(base, "sym.sock")
+	if err := os.Symlink(filepath.Join(base, "tgt.sock"), symSock); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, err := Dial(ctx, symSock); !errors.Is(err, ErrSymlinkSocket) {
+		t.Fatalf("Dial symlink err = %v", err)
+	}
+	regSock := filepath.Join(base, "reg.sock")
+	if err := os.WriteFile(regSock, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := Dial(ctx, regSock); !errors.Is(err, ErrNotSocket) {
+		t.Fatalf("Dial regular err = %v", err)
+	}
+	if _, err := Dial(ctx, filepath.Join(base, "missing.sock")); err == nil {
+		t.Fatal("expected Dial missing socket error")
+	}
+
+	// ListenAndServe + CheckServerSocket on live socket + invalid RPC dispatches.
+	sock := filepath.Join(base, "run", "live.sock")
+	h := &fakeTurnHandler{fakeHandler: &fakeHandler{
+		subscribeFn: func(_ context.Context, req SubscribeRequest) (<-chan Event, error) {
+			if req.TurnID == "fail-sub" {
+				return nil, errors.New("sub denied")
+			}
+			ch := make(chan Event)
+			close(ch)
+			return ch, nil
+		},
+	}}
+	srv, err := NewServer(ServerConfig{SocketPath: sock, Handler: h})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	sCtx, sCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- srv.ListenAndServe(sCtx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, sErr := os.Lstat(sock); sErr == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := CheckServerSocket(ctx, sock); !errors.Is(err, ErrSocketInUse) {
+		t.Fatalf("CheckServerSocket live err = %v, want ErrSocketInUse", err)
+	}
+
+	cli, err := Dial(ctx, sock)
+	if err != nil {
+		t.Fatalf("Dial live: %v", err)
+	}
+	// Invalid calls via Client.
+	if _, err := cli.CancelTurn(ctx, "   "); err == nil {
+		t.Fatal("expected empty turn_id error")
+	}
+	if _, err := cli.RunTurn(ctx, RunTurnRequest{Prompt: "   "}); err == nil {
+		t.Fatal("expected empty prompt error")
+	}
+	var rpcErr *RPCError
+	subFail, err := cli.Subscribe(ctx, SubscribeRequest{TurnID: "fail-sub"})
+	if err != nil {
+		t.Fatalf("Subscribe fail-sub dial: %v", err)
+	}
+	for range subFail.Messages() {
+	}
+	if !errors.As(subFail.Err(), &rpcErr) || rpcErr.Code != "subscribe_failed" {
+		t.Fatalf("expected subscribe_failed RPCError, got %v", subFail.Err())
+	}
+	_ = subFail.Close()
+
+	// Unknown method & invalid params over raw conn.
+	raw, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	fr := NewFramer(raw, 4096, 8)
+	for _, line := range []string{
+		`{"id":"1","method":"unknown.op"}`,
+		`{"id":"2","method":"runtime.probe","params":"bad"}`,
+		`{"id":"3","method":"turn.cancel","params":"bad"}`,
+		`{"id":"4","method":"turn.run","params":"bad"}`,
+	} {
+		_, _ = raw.Write([]byte(line + "\n"))
+		respRaw, rErr := fr.ReadFrame()
+		if rErr != nil {
+			t.Fatalf("ReadFrame %s: %v", line, rErr)
+		}
+		var resp Response
+		if jErr := json.Unmarshal(respRaw, &resp); jErr != nil || resp.Error == nil {
+			t.Fatalf("expected RPC error for %s, got %s err=%v", line, respRaw, jErr)
+		}
+	}
+	_ = raw.Close()
+
+	// Invalid JSON frame and invalid subscribe params close server handler cleanly.
+	rawBad, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("net.Dial bad: %v", err)
+	}
+	_, _ = rawBad.Write([]byte(`{"id":"5","method":"events.subscribe","params":"bad"}` + "\n"))
+	respRaw, _ := NewFramer(rawBad, 4096, 8).ReadFrame()
+	if !strings.Contains(string(respRaw), "invalid_params") {
+		t.Fatalf("expected invalid_params for subscribe, got %s", respRaw)
+	}
+	_ = rawBad.Close()
+
+	// Subscribe after Client.Close returns ErrClientClosed.
+	_ = cli.Close()
+	if _, err := cli.Subscribe(ctx, SubscribeRequest{}); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("Subscribe after Close err = %v, want ErrClientClosed", err)
+	}
+
+	sCancel()
+	if err := <-done; err != nil {
+		t.Fatalf("ListenAndServe err = %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+}

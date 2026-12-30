@@ -147,6 +147,7 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 		defer cancelPersist()
 	}
 
+	probeStartNS := nonNegUint64(now.UTC().UnixNano())
 	if opts.NoPersist {
 		var (
 			existing    journal.AccountProbeRecord
@@ -158,7 +159,7 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 				return quota.Observation{}, err
 			}
 		}
-		_, mergedObs, _ := rt.reduceActiveProbe(acct, obs, existing, hasExisting, ttl, lowBP)
+		_, mergedObs, _ := rt.reduceActiveProbe(acct, obs, existing, hasExisting, ttl, lowBP, probeStartNS)
 		return mergedObs, nil
 	}
 
@@ -173,7 +174,7 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 			if curGen != acct.Generation {
 				return prev, nil, false, journal.ErrGenerationMismatch
 			}
-			rec, merged, persist := rt.reduceActiveProbe(acct, obs, prev, found, ttl, lowBP)
+			rec, merged, persist := rt.reduceActiveProbe(acct, obs, prev, found, ttl, lowBP, probeStartNS)
 			mergedObs = merged
 			if !persist {
 				return prev, nil, false, nil
@@ -203,6 +204,7 @@ func (rt *Runtime) reduceActiveProbe(
 	hasExisting bool,
 	ttl time.Duration,
 	lowBP int64,
+	probeStartNS uint64,
 ) (journal.AccountProbeRecord, quota.Observation, bool) {
 	isTimeout := obs.Cooldown != nil && obs.Cooldown.Kind == quota.CooldownTimeout
 	curState := probeStateFromRecord(existing, hasExisting, acct.Generation)
@@ -259,6 +261,7 @@ func (rt *Runtime) reduceActiveProbe(
 		return journal.AccountProbeRecord{}, obs, false
 	}
 
+	preserveNewerQuota429Cooldown(existing, hasExisting, acct.Generation, obsNS, probeStartNS, &dec.State)
 	rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, existing, hasExisting, dec.State, obsOK, ttl)
 	return rec, mergedObs, true
 }

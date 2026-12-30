@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -178,31 +177,7 @@ func TestCheckWireUnavailableAndReadOnly(t *testing.T) {
 }
 
 func TestCheckWireVersionInputJSONRPCInitialize(t *testing.T) {
-	tmp := t.TempDir()
-	var script, body string
-	if goruntime.GOOS == "windows" {
-		script = filepath.Join(tmp, "fake-claude-acp.cmd")
-		body = "@echo off\r\n" +
-			`findstr /L /C:"\"method\":\"initialize\"" >nul` + "\r\n" +
-			"if errorlevel 1 exit /b 2\r\n" +
-			`echo {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"@zed-industries/claude-agent-acp","title":"Claude Agent","version":"0.23.1"},"authMethods":[]}}` + "\r\n"
-	} else {
-		script = filepath.Join(tmp, "fake-claude-acp")
-		body = `#!/bin/sh
-IFS= read -r line || exit 1
-case "$line" in
-  *'"method":"initialize"'*)
-    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"@zed-industries/claude-agent-acp","title":"Claude Agent","version":"0.23.1"},"authMethods":[]}}'
-    ;;
-  *)
-    exit 2
-    ;;
-esac
-`
-	}
-	if err := os.WriteFile(script, []byte(body), 0o700); err != nil { //nolint:gosec // G306: test helper executable
-		t.Fatalf("write fake script: %v", err)
-	}
+	script := linkOrCopyTestBinary(t, t.TempDir(), fakeClaudeACPBinName)
 	fixDir, ok := findWireFixturesDir()
 	if !ok {
 		if insideRepoCheckout() {
