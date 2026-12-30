@@ -20,7 +20,7 @@ import (
 const (
 	postSigKillWait   = 500 * time.Millisecond
 	groupPollInterval = 5 * time.Millisecond
-	stderrDrainGrace  = 200 * time.Millisecond
+	stderrDrainGrace  = 2 * time.Second
 )
 
 type serverOptions struct {

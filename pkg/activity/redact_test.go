@@ -301,3 +301,19 @@ func TestSafeDiagnosticLongRegisteredLiteralBeforeTruncation(t *testing.T) {
 		t.Fatalf("SafeDiagnostic leaked long regex secret prefix: %q", diagSK)
 	}
 }
+
+func TestPlaintextSecretStartingWithBracketOrBraceRedacted(t *testing.T) {
+	for _, input := range []string{
+		"password=]opaqueCredential123",
+		"password=}opaqueCredential456",
+		"secret=]mixed}tail",
+	} {
+		got := activity.RedactText(input)
+		if strings.Contains(got, "opaqueCredential") || strings.Contains(got, "mixed}tail") {
+			t.Fatalf("RedactText(%q) leaked secret: %q", input, got)
+		}
+		if !strings.Contains(got, activity.RedactedPlaceholder) {
+			t.Fatalf("RedactText(%q) missing placeholder: %q", input, got)
+		}
+	}
+}

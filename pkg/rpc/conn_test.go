@@ -617,3 +617,46 @@ func TestWriteQueueFullClosesConnOnDroppedErrorResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestNotificationQueueFullClosesConnFailClosed(t *testing.T) {
+	clientRW, peerRW := newPipePair()
+	defer func() { _ = peerRW.Close() }()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	conn := rpc.NewConn(clientRW, rpc.ConnOptions{
+		InboundQueueSize: 1,
+		OnNotification: func(_ rpc.IncomingNotification) {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+		},
+	})
+	defer func() {
+		releaseOnce.Do(func() { close(release) })
+		_ = conn.Close()
+	}()
+
+	// Notification 1 blocks inside OnNotification; 2 fills notifQueue(1); 3 overflows and must fail closed.
+	_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"n/1"}`+"\n")
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first notification handler")
+	}
+	_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"n/2"}`+"\n"+
+		`{"jsonrpc":"2.0","method":"turn/completed"}`+"\n")
+
+	select {
+	case <-conn.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Conn to fail closed when notification queue overflows")
+	}
+	if !errors.Is(conn.Err(), rpc.ErrInboundQueueFull) {
+		t.Fatalf("conn.Err() = %v, want ErrInboundQueueFull", conn.Err())
+	}
+}

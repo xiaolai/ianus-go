@@ -56,6 +56,8 @@ func (c *Conn) readLoop() {
 					return
 				default:
 					c.reportMalformed(ErrInboundQueueFull, raw)
+					c.shutdown(ErrInboundQueueFull, true)
+					return
 				}
 			}
 		}
