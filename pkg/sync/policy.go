@@ -171,6 +171,8 @@ var deniedSecretExts = map[string]struct{}{
 var (
 	segmentTokenSplitRe = regexp.MustCompile(`[^a-z0-9]+`)
 	pemHeaderRe         = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	xAPIKeyRe           = regexp.MustCompile(`(?i)\bx-api-key\b["']?\s*[:=]\s*["']?[^\s"'\\,;]+`)
+	sessionIDPairRe     = regexp.MustCompile(`(?i)(?:"session_id"|'session_id'|\bsession_id\b)(\s*[:=]\s*)(?:"([^"\r\n\\]*)"|'([^'\r\n\\]*)'|([^\s"'&\\,;{}\[\]]+))`)
 )
 
 // IsSecretPath reports whether any segment or extension of relSlash matches
@@ -260,9 +262,10 @@ func shouldEnterDir(p account.Provider, dirRelSlash string) bool {
 	return false
 }
 
-// ScanContent rejects binary/non-UTF-8 content, PEM private keys, and any
-// content altered by redactor.RedactText (static secret patterns or registered
-// exact literals).
+// ScanContent rejects binary/non-UTF-8 content, PEM private keys, x-api-key
+// fields, and any content altered by redactor.RedactText (static secret patterns
+// or registered exact literals), while allowing harmless non-secret
+// "session_id" metadata keys in transcripts and configs.
 func ScanContent(data []byte, redactor *activity.Redactor) (ok bool, reason Reason, detail string) {
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
 		return false, ReasonBinaryOrOversize, "binary or invalid UTF-8 content refused"
@@ -271,15 +274,68 @@ func ScanContent(data []byte, redactor *activity.Redactor) (ok bool, reason Reas
 	if pemHeaderRe.MatchString(text) {
 		return false, ReasonSecretCanary, "PEM private key header detected"
 	}
+	baseline := normalizeControlChars(text)
+	if xAPIKeyRe.MatchString(baseline) {
+		return false, ReasonSecretCanary, "x-api-key header or field detected"
+	}
 	if redactor == nil {
 		redactor = activity.NewRedactor()
 	}
-	baseline := normalizeControlChars(text)
 	redacted := redactor.RedactText(text)
-	if redacted != baseline {
-		return false, ReasonSecretCanary, "activity.Redactor canary detected secret material"
+	if redacted == baseline {
+		return true, "", ""
 	}
-	return true, "", ""
+	if masked, ok := maskHarmlessSessionIDs(baseline, redactor); ok && redactor.RedactText(masked) == masked {
+		return true, "", ""
+	}
+	return false, ReasonSecretCanary, "activity.Redactor canary detected secret material"
+}
+
+func maskHarmlessSessionIDs(baseline string, redactor *activity.Redactor) (string, bool) {
+	locs := sessionIDPairRe.FindAllStringSubmatchIndex(baseline, -1)
+	if len(locs) == 0 {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(baseline))
+	cursor := 0
+	for _, loc := range locs {
+		fullMatch := baseline[loc[0]:loc[1]]
+		sepStart := loc[2]
+		keyPart := baseline[loc[0]:sepStart]
+		rawKey := strings.Trim(keyPart, `"'`)
+		if redactor.RedactText(rawKey) != rawKey {
+			return "", false
+		}
+		if fullRedacted := redactor.RedactText(fullMatch); !strings.Contains(strings.ToLower(fullRedacted), "session_id") {
+			return "", false
+		}
+		val := extractSessionIDValue(baseline, loc)
+		if val != "" && redactor.RedactText(val) != val {
+			return "", false
+		}
+		b.WriteString(baseline[cursor:loc[0]])
+		if strings.HasPrefix(keyPart, `"`) {
+			b.WriteString(`"sync_sess_id"`)
+		} else if strings.HasPrefix(keyPart, `'`) {
+			b.WriteString(`'sync_sess_id'`)
+		} else {
+			b.WriteString(`sync_sess_id`)
+		}
+		b.WriteString(baseline[sepStart:loc[1]])
+		cursor = loc[1]
+	}
+	b.WriteString(baseline[cursor:])
+	return b.String(), true
+}
+
+func extractSessionIDValue(s string, loc []int) string {
+	for _, pairIdx := range [3]int{4, 6, 8} {
+		if loc[pairIdx] >= 0 && loc[pairIdx+1] >= 0 {
+			return s[loc[pairIdx]:loc[pairIdx+1]]
+		}
+	}
+	return ""
 }
 
 func normalizeControlChars(s string) string {

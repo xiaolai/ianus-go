@@ -226,17 +226,9 @@ func publishStagedNoFollow(tmpPath, destPath string, destExists bool, plannedDes
 		return nil
 	}
 	if !force && destExists {
-		curDigest, curExists, curNonRegular, err := hashRegularNoFollow(destPath)
-		if err != nil {
-			return err
-		}
-		if curNonRegular {
-			return fmt.Errorf("%w: destination %q is not a regular file", ErrInvalidInput, destPath)
-		}
-		if !curExists || curDigest != plannedDestDigest {
-			return fmt.Errorf("%w: destination %q modified concurrently during sync", ErrConflict, destPath)
-		}
-	} else if err := rejectDestReparse(destPath); err != nil {
+		return publishReplaceWithBackup(tmpPath, destPath, plannedDestDigest, rejectDestReparse)
+	}
+	if err := rejectDestReparse(destPath); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {

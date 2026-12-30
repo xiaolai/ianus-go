@@ -629,3 +629,211 @@ func TestSyncConcurrentSerializationAndLockLocation(t *testing.T) {
 		t.Fatalf("holder Sync err: %v", hErr)
 	}
 }
+
+func TestScanContentSessionIDCompatibility(t *testing.T) {
+	red := activity.NewRedactor("registered-opaque-secret-42")
+
+	allowed := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "json_session_id",
+			body: `{"type":"session_meta","session_id":"sess-abc-123","text":"hello"}` + "\n",
+		},
+		{
+			name: "jsonl_multiple_session_ids",
+			body: "{\"session_id\": \"sess-abc-123\", \"event\": \"start\"}\n{\"session_id\": \"550e8400-e29b-41d4-a716-446655440000\", \"event\": \"end\"}\n",
+		},
+		{
+			name: "toml_session_id",
+			body: "session_id = \"sess-abc-123\"\nmodel = \"gpt-5\"\n",
+		},
+		{
+			name: "single_quoted_session_id",
+			body: "{'session_id': 'sess-abc-123'}\n",
+		},
+		{
+			name: "unquoted_session_id",
+			body: "session_id=sess-abc-123\n",
+		},
+		{
+			name: "redacted_session_id",
+			body: `{"session_id":"[REDACTED]","ok":true}`,
+		},
+	}
+	for _, tc := range allowed {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			ok, reason, detail := sync.ScanContent([]byte(tc.body), red)
+			if !ok {
+				t.Fatalf("ScanContent(%s) = (false, %s, %q), want true", tc.name, reason, detail)
+			}
+		})
+	}
+
+	denied := []struct {
+		name   string
+		body   string
+		custom *activity.Redactor
+	}{
+		{name: "session_id_sk_token", body: `{"session_id": "sk-proj-secret1234567890"}`},
+		{name: "session_id_ya29", body: `{"session_id": "ya29.` + `a0AfH6SMBxSecret12345"}`},
+		{name: "session_id_ghp", body: `{"session_id": "ghp_1234567890123456789012"}`},
+		{name: "session_id_aiza", body: `{"session_id": "AIzaSyA12345678901234567890"}`},
+		{name: "session_id_akia", body: `{"session_id": "AKIA` + `IOSFODNN7EXAMPLE"}`},
+		{name: "session_id_lgm", body: `{"session_id": "lgm_secret_token_999"}`},
+		{name: "session_id_bearer", body: `{"session_id": "Bearer secret-jwt-token"}`},
+		{name: "session_id_registered_literal", body: `{"session_id": "registered-opaque-secret-42"}`},
+		{
+			name:   "session_id_full_pair_literal",
+			body:   `{"session_id": "sess-abc-123"}`,
+			custom: activity.NewRedactor(`"session_id": "sess-abc-123"`),
+		},
+		{name: "co_occurring_access_token", body: `{"session_id":"sess-abc-123","access_token":"tok-1"}`},
+		{name: "co_occurring_refresh_token", body: `{"session_id":"sess-abc-123","refresh_token":"tok-2"}`},
+		{name: "co_occurring_id_token", body: `{"session_id":"sess-abc-123","id_token":"tok-3"}`},
+		{name: "co_occurring_api_key", body: `{"session_id":"sess-abc-123","api_key":"key-1"}`},
+		{name: "co_occurring_x_api_key", body: `{"session_id":"sess-abc-123","x-api-key":"key-2"}`},
+		{name: "co_occurring_authorization", body: `{"session_id":"sess-abc-123","authorization":"secret"}`},
+		{name: "co_occurring_password", body: `{"session_id":"sess-abc-123","password":"pw"}`},
+		{name: "co_occurring_secret", body: `{"session_id":"sess-abc-123","secret":"sec"}`},
+		{name: "co_occurring_token", body: `{"session_id":"sess-abc-123","token":"tok"}`},
+		{name: "co_occurring_cookie", body: `{"session_id":"sess-abc-123","cookie":"sid=abc"}`},
+		{name: "co_occurring_lgm_kv", body: `{"session_id":"sess-abc-123","lgm_key":"val"}`},
+		{name: "co_occurring_pem", body: "{\"session_id\":\"sess-abc-123\"}\n-----BEGIN " + "RSA PRIVATE KEY-----\nabc\n"},
+	}
+	for _, tc := range denied {
+		t.Run("deny_"+tc.name, func(t *testing.T) {
+			r := red
+			if tc.custom != nil {
+				r = tc.custom
+			}
+			ok, reason, _ := sync.ScanContent([]byte(tc.body), r)
+			if ok || reason != sync.ReasonSecretCanary {
+				t.Fatalf("ScanContent(%s) = (%v, %s), want (false, %s)", tc.name, ok, reason, sync.ReasonSecretCanary)
+			}
+		})
+	}
+
+	// Verify end-to-end Sync copies real transcript with harmless session_id
+	// and denies transcript carrying sk- token in session_id.
+	ctx := context.Background()
+	root := t.TempDir()
+	nativeDir := filepath.Join(root, "native-codex")
+	homeRoot := filepath.Join(root, "home")
+	writeFile(t, filepath.Join(nativeDir, "sessions/ok.jsonl"), "{\"session_id\":\"sess-abc-123\",\"msg\":\"hi\"}\n", 0o644)
+	writeFile(t, filepath.Join(nativeDir, "sessions/bad.jsonl"), "{\"session_id\":\"sk-proj-secret1234567890\"}\n", 0o644)
+
+	res, err := sync.Sync(ctx, sync.Request{
+		Provider:  account.ProviderCodex,
+		AccountID: "acct-sess",
+		NativeDir: nativeDir,
+		HomeRoot:  homeRoot,
+		Redactor:  red,
+	})
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if res.Copied != 1 || res.Denied != 1 {
+		t.Fatalf("counts = %+v, want Copied=1 Denied=1", res)
+	}
+	if it := findItem(t, res.Items, "sessions/ok.jsonl"); it.Action != sync.ActionCopy {
+		t.Fatalf("ok.jsonl = %+v, want copy", it)
+	}
+	if it := findItem(t, res.Items, "sessions/bad.jsonl"); it.Action != sync.ActionDeny || it.Reason != sync.ReasonSecretCanary {
+		t.Fatalf("bad.jsonl = %+v, want deny/secret_canary", it)
+	}
+}
+
+func TestSyncValidationErrorsAndDestCases(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	validSrc := filepath.Join(root, "src")
+	validHome := filepath.Join(root, "home")
+	writeFile(t, filepath.Join(validSrc, "AGENTS.md"), "ok\n", 0o644)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := sync.Preview(canceledCtx, sync.Request{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Preview canceled err = %v", err)
+	}
+	if _, err := sync.Sync(canceledCtx, sync.Request{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sync canceled err = %v", err)
+	}
+
+	cases := []struct {
+		name string
+		req  sync.Request
+		want error
+	}{
+		{
+			name: "bad_provider",
+			req:  sync.Request{Provider: "unknown", AccountID: "a1", NativeDir: validSrc, HomeRoot: validHome},
+			want: sync.ErrUnsupportedProvider,
+		},
+		{
+			name: "bad_account_id",
+			req:  sync.Request{Provider: account.ProviderCodex, AccountID: "../bad", NativeDir: validSrc, HomeRoot: validHome},
+			want: sync.ErrInvalidInput,
+		},
+		{
+			name: "empty_paths",
+			req:  sync.Request{Provider: account.ProviderCodex, AccountID: "a1"},
+			want: sync.ErrInvalidInput,
+		},
+		{
+			name: "negative_max_bytes",
+			req:  sync.Request{Provider: account.ProviderCodex, AccountID: "a1", NativeDir: validSrc, HomeRoot: validHome, MaxFileBytes: -1},
+			want: sync.ErrInvalidInput,
+		},
+		{
+			name: "missing_source",
+			req:  sync.Request{Provider: account.ProviderCodex, AccountID: "a1", NativeDir: filepath.Join(root, "missing"), HomeRoot: validHome},
+			want: sync.ErrSourceNotFound,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := sync.Preview(ctx, tc.req); !errors.Is(err, tc.want) {
+				t.Fatalf("Preview(%s) err = %v, want %v", tc.name, err, tc.want)
+			}
+			if _, err := sync.Sync(ctx, tc.req); !errors.Is(err, tc.want) {
+				t.Fatalf("Sync(%s) err = %v, want %v", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	// NativeDir is a regular file rather than directory.
+	fileSrc := filepath.Join(root, "not-a-dir")
+	writeFile(t, fileSrc, "hi", 0o600)
+	if _, err := sync.Preview(ctx, sync.Request{
+		Provider:  account.ProviderCodex,
+		AccountID: "a1",
+		NativeDir: fileSrc,
+		HomeRoot:  validHome,
+	}); !errors.Is(err, sync.ErrInvalidInput) {
+		t.Fatalf("file nativeDir err = %v, want ErrInvalidInput", err)
+	}
+
+	// Unforced Sync when destination exists and matches nothing (no checkpoint) -> ErrConflict;
+	// also test matching destination writes checkpoint without rewriting file.
+	destRoot := filepath.Join(validHome, "engines", string(account.ProviderCodex), "a-match")
+	writeFile(t, filepath.Join(destRoot, "AGENTS.md"), "ok\n", 0o600)
+	cps := newMemCheckpoints()
+	resMatch, err := sync.Sync(ctx, sync.Request{
+		Provider:    account.ProviderCodex,
+		AccountID:   "a-match",
+		NativeDir:   validSrc,
+		HomeRoot:    validHome,
+		Checkpoints: cps,
+	})
+	if err != nil {
+		t.Fatalf("Sync dest-matches err = %v", err)
+	}
+	if resMatch.Skipped != 1 || len(cps.data) != 1 {
+		t.Fatalf("dest-matches = (%+v, cps=%d)", resMatch, len(cps.data))
+	}
+	if it := findItem(t, resMatch.Items, "AGENTS.md"); it.Reason != sync.ReasonDestMatches {
+		t.Fatalf("reason = %s, want dest_matches", it.Reason)
+	}
+}
