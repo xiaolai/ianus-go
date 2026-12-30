@@ -14,7 +14,7 @@ import (
 
 // SchemaVersion is the current SQLite schema version tracked by both
 // PRAGMA user_version and the schema_migrations table.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // DefaultBusyTimeout is applied to SQLite connections when Options.BusyTimeout is zero.
 const DefaultBusyTimeout = 5 * time.Second
@@ -60,6 +60,30 @@ const (
 	LeaseStatusActive   = "active"
 	LeaseStatusReleased = "released"
 	LeaseStatusLost     = "lost"
+
+	ProbeScopeAccount   = "account"
+	ProbeScopeModel     = "model"
+	ProbeScopeWorkspace = "workspace"
+
+	ProbeSourceWarmRPC       = "warm_rpc"
+	ProbeSourceCLIJSON       = "cli_json"
+	ProbeSourcePassiveSignal = "passive_signal"
+	ProbeSourcePluginHTTP    = "plugin_http"
+
+	ProbeAvailObserved     = "observed"
+	ProbeAvailUnconfigured = "unconfigured"
+	ProbeAvailUnavailable  = "unavailable"
+	ProbeAvailUnsupported  = "unsupported"
+	ProbeAvailError        = "error"
+
+	WindowUnknown   uint8 = 0
+	WindowAvailable uint8 = 1
+	WindowLow       uint8 = 2
+	WindowExhausted uint8 = 3
+
+	CooldownNone     uint8 = 0
+	CooldownQuota429 uint8 = 1
+	CooldownTimeout  uint8 = 2
 )
 
 // Error sentinels returned by Store and Tx operations.
@@ -246,6 +270,37 @@ type ReconcileReport struct {
 	DetachedServers    int `json:"detached_servers"`
 	DetachedSessions   int `json:"detached_sessions"`
 	StaleLocksReleased int `json:"stale_locks_released"`
+}
+
+// AccountProbeRecord mirrors the account_probes table.
+// Nullable columns use pointer types (or nil slices) so SQL NULL never
+// collapses to zero values.
+type AccountProbeRecord struct {
+	AccountID      string  `json:"account_id"`
+	Scope          string  `json:"scope"`
+	ScopeKey       string  `json:"scope_key"`
+	Generation     int64   `json:"generation"`
+	Source         string  `json:"source"`
+	Availability   string  `json:"availability"`
+	ObservedAt     int64   `json:"observed_at"`
+	FetchedAt      int64   `json:"fetched_at"`
+	TTLNS          int64   `json:"ttl_ns"`
+	HasSnapshot    bool    `json:"has_snapshot"`
+	Stale          bool    `json:"stale"`
+	WindowStatus   uint8   `json:"window_status"`
+	RemainingBP    *int64  `json:"remaining_bp,omitempty"`
+	CooldownUntil  *int64  `json:"cooldown_until,omitempty"`
+	CooldownKind   uint8   `json:"cooldown_kind"`
+	AuthState      uint8   `json:"auth_state"`
+	IdentityDigest string  `json:"identity_digest"`
+	PlanType       *string `json:"plan_type,omitempty"`
+	OrgType        *string `json:"org_type,omitempty"`
+	RateLimitTier  *string `json:"rate_limit_tier,omitempty"`
+	JWTUnverified  bool    `json:"jwt_unverified"`
+	WindowsJSON    []byte  `json:"windows_json"`
+	BalanceJSON    []byte  `json:"balance_json,omitempty"`
+	LastError      string  `json:"last_error"`
+	UpdatedAt      int64   `json:"updated_at"`
 }
 
 func isTurnActive(st uint8) bool {

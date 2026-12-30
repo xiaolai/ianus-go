@@ -187,7 +187,7 @@ func migrate(ctx context.Context, db *sql.DB, nowNanos int64) error {
 	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return fmt.Errorf("journal: read user_version: %w", err)
 	}
-	if version > SchemaVersion {
+	if version < 0 || version > SchemaVersion {
 		return fmt.Errorf("%w: db=%d supported=%d", ErrUnsupportedSchemaVersion, version, SchemaVersion)
 	}
 	if version == 0 {
@@ -201,13 +201,32 @@ func migrate(ctx context.Context, db *sql.DB, nowNanos int64) error {
 		); err != nil {
 			return fmt.Errorf("journal: record migration v1: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
-			return fmt.Errorf("journal: set user_version=1: %w", err)
-		}
+		version = 1
 	} else {
 		var applied int
 		if err := tx.QueryRowContext(ctx, `SELECT version FROM schema_migrations WHERE version = 1`).Scan(&applied); err != nil {
 			return fmt.Errorf("journal: verify schema_migrations v1: %w", err)
+		}
+	}
+
+	if version == 1 {
+		if _, err := tx.ExecContext(ctx, schemaV2DDL); err != nil {
+			return fmt.Errorf("journal: apply schema v2: %w", err)
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`,
+			nowNanos,
+		); err != nil {
+			return fmt.Errorf("journal: record migration v2: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+			return fmt.Errorf("journal: set user_version=2: %w", err)
+		}
+	} else {
+		var applied int
+		if err := tx.QueryRowContext(ctx, `SELECT version FROM schema_migrations WHERE version = 2`).Scan(&applied); err != nil {
+			return fmt.Errorf("journal: verify schema_migrations v2: %w", err)
 		}
 	}
 

@@ -40,6 +40,8 @@ const (
 	KindApprovalRes      Kind = "approval.resolved"
 	KindUsageUpdated     Kind = "usage.updated"
 	KindPlanUpdated      Kind = "plan.updated"
+	KindQuotaObserved    Kind = "quota.observed"
+	KindAccountStatus    Kind = "account.status"
 	KindRawFrame         Kind = "raw.frame"
 	KindDiagnosticStderr Kind = "diagnostic.stderr"
 	KindSubscriberLagged Kind = "subscriber.lagged"
