@@ -25,6 +25,7 @@ type Server struct {
 	listener   *net.UnixListener
 	ownsSocket bool
 	closed     bool
+	closeDone  chan struct{}
 	conns      map[*net.UnixConn]struct{}
 	wg         sync.WaitGroup
 }
@@ -52,6 +53,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		absPath:    absPath,
 		handler:    cfg.Handler,
 		verifyPeer: verifyPeerConn,
+		closeDone:  make(chan struct{}),
 		conns:      make(map[*net.UnixConn]struct{}),
 	}, nil
 }
@@ -105,6 +107,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // Close is called.
 func (s *Server) Serve(ctx context.Context) error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	if s.listener == nil {
 		if err := s.listenLocked(ctx); err != nil {
 			s.mu.Unlock()
@@ -158,7 +164,7 @@ func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		s.wg.Wait()
+		<-s.closeDone
 		return nil
 	}
 	s.closed = true
@@ -171,6 +177,7 @@ func (s *Server) Close() error {
 		conns = append(conns, c)
 	}
 	s.mu.Unlock()
+	defer close(s.closeDone)
 
 	var closeErr error
 	if ln != nil {

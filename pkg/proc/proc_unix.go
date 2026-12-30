@@ -13,6 +13,12 @@ func configureProcGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+func startAndAttach(cmd *exec.Cmd) error {
+	return cmd.Start()
+}
+
+func releaseProcessJob(_ int) {}
+
 func signalGroup(pgid int, sig syscall.Signal) error {
 	if pgid <= 0 {
 		return ErrInvalidPID

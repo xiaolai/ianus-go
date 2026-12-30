@@ -15,6 +15,7 @@ import (
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/activity"
+	"github.com/xiaolai/ianus-go/pkg/ipc"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 )
 
@@ -179,18 +180,56 @@ func streamActivities(ctx context.Context, name string, args []string, stdout, s
 	}
 }
 
-func cmdCancel(_ context.Context, args []string, stdout, stderr io.Writer) error {
+func cmdCancel(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	_ = fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(fs.Output(), "usage: ianus cancel --turn <id> [--socket <path>] [--home <dir>] [--json]")
+		_, _ = fmt.Fprintln(fs.Output(), "cancels an active turn cross-process via the running 'ianus daemon' control socket")
+		fs.PrintDefaults()
+	}
+	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
+	socketFlag := fs.String("socket", "", "daemon IPC socket path (default <home>/run/ianus.sock)")
 	turnID := fs.String("turn", "", "turn ID to cancel")
+	asJSON := fs.Bool("json", false, "emit JSON output")
 	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
-	if strings.TrimSpace(*turnID) == "" {
-		return fmt.Errorf("cancel requires --turn <id>")
+	if fs.NArg() != 0 {
+		return &exitCodeError{code: 2, err: fmt.Errorf("cancel accepts no positional arguments")}
 	}
-	return fmt.Errorf("cross-process turn cancellation is unsupported (no daemon control socket for turn %q)", *turnID)
+	tid := strings.TrimSpace(*turnID)
+	if tid == "" {
+		return &exitCodeError{code: 2, err: fmt.Errorf("cancel requires --turn <id>")}
+	}
+	resolvedHome, err := resolveRuntimeHome(*home)
+	if err != nil {
+		return err
+	}
+	sockPath, err := resolveDaemonSocket(*socketFlag, resolvedHome)
+	if err != nil {
+		return err
+	}
+	cli, err := ipc.Dial(ctx, sockPath)
+	if err != nil {
+		return fmt.Errorf("cancel turn %q: cannot connect to daemon socket %s: %w (start 'ianus daemon --socket %s' first)", tid, sockPath, err, sockPath)
+	}
+	defer func() { _ = cli.Close() }()
+
+	res, err := cli.CancelTurn(ctx, tid)
+	if err != nil {
+		return fmt.Errorf("cancel turn %q: %w", tid, err)
+	}
+	if *asJSON {
+		if jErr := writeJSON(stdout, res); jErr != nil {
+			return jErr
+		}
+	} else {
+		_, _ = fmt.Fprintf(stdout, "turn=%s cancelled=%t\n", res.TurnID, res.Cancelled)
+	}
+	if !res.Cancelled {
+		return fmt.Errorf("cancel turn %q: turn not found or already terminal", tid)
+	}
+	return nil
 }
 
 func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -291,5 +330,10 @@ func printDriftTable(w io.Writer, rep runtime.DriftReport) {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor|account|probe|sync|version> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor|account|probe|sync|daemon|journal|version> [flags]")
+	_, _ = fmt.Fprintln(w, "  daemon   serve owner-only local IPC control socket (--socket, --db, --home, --mode, --json)")
+	_, _ = fmt.Fprintln(w, "  journal  maintenance commands: journal prune (--before-seq, --older-than, --keep-min-rows, --dry-run, --compact)")
+	_, _ = fmt.Fprintln(w, "  cancel   cancel active turn cross-process via daemon IPC (--turn, --socket, --home, --json)")
+	_, _ = fmt.Fprintln(w, "  sync     one-way non-secret copy native -> home (--preview, --provider, --account, --native-dir, --force)")
+	_, _ = fmt.Fprintln(w, "  doctor   inspect runtime health or read-only wire drift (--check-wire, --json)")
 }

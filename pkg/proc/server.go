@@ -108,11 +108,10 @@ func startServer(ctx context.Context, opts serverOptions) (*Server, error) {
 	cmd.Stderr = stderrW
 	configureProcGroup(cmd)
 
-	if err := cmd.Start(); err != nil {
+	if err := startAndAttach(cmd); err != nil {
 		closeFiles(stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW)
 		return nil, fmt.Errorf("proc: start %q: %w", opts.spec.Binary, err)
 	}
-	// Close child-side pipe ends in parent immediately so EOF propagates cleanly.
 	closeFiles(stdinR, stdoutW, stderrW)
 
 	pid := cmd.Process.Pid
@@ -302,6 +301,7 @@ func reapAndKillGroup(pgid int, deadline time.Time, alreadySignaled bool, ctx co
 	if pgid <= 0 {
 		return
 	}
+	defer releaseProcessJob(pgid)
 	reapGroup(pgid)
 	if !isGroupAlive(pgid) {
 		return

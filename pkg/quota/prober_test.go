@@ -1,3 +1,5 @@
+//go:build unix
+
 package quota
 
 import (
@@ -21,24 +23,6 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
-
-type fakeRunner struct {
-	fn func(ctx context.Context, spec RunSpec) (RunResult, error)
-}
-
-func (f fakeRunner) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
-	return f.fn(ctx, spec)
-}
-
-func envValue(env []string, key string) (string, bool) {
-	prefix := key + "="
-	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			return strings.TrimPrefix(entry, prefix), true
-		}
-	}
-	return "", false
-}
 
 func TestExecRunner_EnvScrubBoundsAndProcessGroupKill(t *testing.T) {
 	t.Setenv("IANUS_SECRET_PARENT_CANARY", "do-not-leak-me")

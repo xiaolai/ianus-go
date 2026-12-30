@@ -34,7 +34,7 @@ func (f *fakeHandler) Ping(context.Context) (PingResult, error) {
 	f.pingCalls.Add(1)
 	return PingResult{
 		OK:        true,
-		Version:   "0.2.0-test",
+		Version:   "1.0.0-test",
 		PID:       os.Getpid(),
 		Timestamp: 123456789,
 	}, nil
