@@ -1,0 +1,77 @@
+version: "2"
+
+run:
+  timeout: 3m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - govet
+    - errcheck
+    - staticcheck
+    - ineffassign
+    - unused
+    - bodyclose
+    - contextcheck
+    - nilerr
+    - exhaustive
+    - gosec
+    - depguard
+  settings:
+    depguard:
+      rules:
+        state-purity:
+          files:
+            - "**/pkg/state/*.go"
+            - "**/pkg/state/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "os"
+              desc: "state/ must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "os/exec"
+              desc: "state/ must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "net"
+              desc: "state/ must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "net/http"
+              desc: "state/ must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "database/sql"
+              desc: "state/ must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "io/fs"
+              desc: "state/ must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "syscall"
+              desc: "state/ must remain pure and zero-I/O for Rattle-on formal verification"
+            - pkg: "golang.org/x/sys"
+              desc: "state/ must remain pure and zero-I/O for Rattle-on formal verification"
+        activity-isolation:
+          files:
+            - "**/pkg/activity/*.go"
+            - "**/pkg/activity/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "github.com/xiaolai/ianus-go/pkg/proc"
+              desc: "activity/ must not depend on proc/"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/journal"
+              desc: "activity/ must not depend on journal/"
+            - pkg: "database/sql"
+              desc: "activity/ must remain storage-free"
+            - pkg: "os/exec"
+              desc: "activity/ must not spawn processes"
+        rpc-isolation:
+          files:
+            - "**/pkg/rpc/*.go"
+            - "**/pkg/rpc/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "database/sql"
+              desc: "rpc/ must remain storage-free"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/journal"
+              desc: "rpc/ must not depend on journal/"
+  exclusions:
+    paths:
+      - tests/consumer
+    rules:
+      - path: "internal/testserver/"
+        linters:
+          - gosec
+        text: "G204"
