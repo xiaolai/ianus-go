@@ -103,8 +103,12 @@ type SessionListResponse struct {
 }
 
 type sessionNewResponse struct {
-	SessionID string          `json:"sessionId"`
-	Meta      json.RawMessage `json:"_meta"`
+	SessionID          string          `json:"sessionId"`
+	Models             json.RawMessage `json:"models"`
+	Modes              json.RawMessage `json:"modes"`
+	ConfigOptions      json.RawMessage `json:"configOptions"`
+	ConfigOptionsSnake json.RawMessage `json:"config_options"`
+	Meta               json.RawMessage `json:"_meta"`
 }
 
 type contentBlock struct {

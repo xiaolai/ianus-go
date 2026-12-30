@@ -76,6 +76,8 @@ type Client struct {
 	logicalSession   string
 	agentVersion     string
 	model            string
+	hasInitMeta      bool
+	initMeta         InitMetadata
 	pendingCtrl      map[string]chan controlResponseBody
 	activeTurn       *pendingTurn
 	firstOutputQueue []firstOutputTask
@@ -120,8 +122,13 @@ func (c *Client) Initialize(ctx context.Context) (dialect.ServerInfo, error) {
 	if err != nil {
 		return dialect.ServerInfo{}, err
 	}
+	meta, hasMeta := extractInitMetadata(resp.Response)
 	c.mu.Lock()
 	ver := c.agentVersion
+	if hasMeta {
+		c.initMeta = meta
+		c.hasInitMeta = true
+	}
 	c.mu.Unlock()
 	if ver == "" {
 		ver = protocolVersion
