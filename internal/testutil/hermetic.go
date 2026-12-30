@@ -14,6 +14,8 @@ var ForbiddenEnvKeys = []string{
 	"OPENAI_API_KEY",
 	"ANTHROPIC_API_KEY",
 	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"GOOGLE_GEMINI_BASE_URL",
 	"XAI_API_KEY",
 	"GROK_API_KEY",
 	"CODEX_API_KEY",
@@ -35,6 +37,7 @@ type Env struct {
 	XDGConfig  string
 	XDGData    string
 	XDGCache   string
+	XDGState   string
 	TmpDir     string
 	pathLookup string
 }
@@ -50,10 +53,11 @@ func HermeticEnv(t *testing.T) Env {
 		XDGConfig:  filepath.Join(root, "xdg", "config"),
 		XDGData:    filepath.Join(root, "xdg", "data"),
 		XDGCache:   filepath.Join(root, "xdg", "cache"),
+		XDGState:   filepath.Join(root, "xdg", "state"),
 		TmpDir:     filepath.Join(root, "tmp"),
 		pathLookup: os.Getenv("PATH"),
 	}
-	for _, dir := range []string{e.Home, e.XDGConfig, e.XDGData, e.XDGCache, e.TmpDir} {
+	for _, dir := range []string{e.Home, e.XDGConfig, e.XDGData, e.XDGCache, e.XDGState, e.TmpDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
@@ -69,6 +73,7 @@ func (e Env) ChildEnv(extra ...string) []string {
 		"XDG_CONFIG_HOME=" + e.XDGConfig,
 		"XDG_DATA_HOME=" + e.XDGData,
 		"XDG_CACHE_HOME=" + e.XDGCache,
+		"XDG_STATE_HOME=" + e.XDGState,
 		"TMPDIR=" + e.TmpDir,
 		"PATH=" + e.pathLookup,
 		"LANG=C.UTF-8",
