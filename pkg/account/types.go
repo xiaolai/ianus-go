@@ -62,11 +62,11 @@ const (
 
 // CapabilityEntry describes isolation support for a (provider, GOOS) pair.
 type CapabilityEntry struct {
-	Provider   Provider
-	GOOS       string
-	Capability IsolationCapability
-	Status     SupportStatus
-	Notes      string
+	Provider   Provider            `json:"provider"`
+	GOOS       string              `json:"goos"`
+	Capability IsolationCapability `json:"capability"`
+	Status     SupportStatus       `json:"status"`
+	Notes      string              `json:"notes"`
 }
 
 // BackendEnv carries operator-supplied endpoint/auth overrides (e.g., DeepSeek
@@ -109,15 +109,15 @@ func (b BackendEnv) clone() BackendEnv {
 
 // Account mirrors the persisted accounts table row without secret material.
 type Account struct {
-	AccountID      string
-	Provider       Provider
-	Mode           state.IsolationMode
-	ProfileDir     string
-	Generation     int64
-	AuthState      state.AuthState
-	IdentityDigest string
-	Quarantined    bool
-	BackendEnvRef  string
+	AccountID      string              `json:"account_id"`
+	Provider       Provider            `json:"provider"`
+	Mode           state.IsolationMode `json:"mode"`
+	ProfileDir     string              `json:"profile_dir"`
+	Generation     int64               `json:"generation"`
+	AuthState      state.AuthState     `json:"auth_state"`
+	IdentityDigest string              `json:"identity_digest"`
+	Quarantined    bool                `json:"quarantined"`
+	BackendEnvRef  string              `json:"backend_env_ref"`
 }
 
 // RegisterRequest registers a new account profile. ProfileDir is optional;

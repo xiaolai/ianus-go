@@ -32,23 +32,63 @@ var allowedExtraEnvKeys = map[string]struct{}{
 	"ANTHROPIC_DEFAULT_HAIKU_MODEL":            {},
 }
 
-// ValidateAgyAppDataRel rejects empty, absolute, backslash, control-char, or
-// traversal paths for agy --app-data-dir (passing an absolute path breaks
+// scrubbedNativeEnvKeys lists exact case-sensitive POSIX env keys stripped in
+// native mode to prevent conflicting vendor overrides across accounts.
+var scrubbedNativeEnvKeys = map[string]struct{}{
+	"CLAUDECODE":        {},
+	"OPENAI_API_KEY":    {},
+	"OPENAI_BASE_URL":   {},
+	"CODEX_HOME":        {},
+	"CLAUDE_CONFIG_DIR": {},
+	"GROK_HOME":         {},
+	"GEMINI_API_KEY":    {},
+	"GOOGLE_API_KEY":    {},
+	"XAI_API_KEY":       {},
+}
+
+// ScrubNativeEnv returns a cloned copy of environ with conflicting vendor
+// override variables removed while preserving host variables (HOME, PATH,
+// USER, LANG, TMPDIR, XDG_*, SSH_AUTH_SOCK, proxy, and Keychain settings).
+// Matching is case-sensitive per POSIX environment variable rules.
+func ScrubNativeEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, _ := strings.Cut(entry, "=")
+		if isScrubbedNativeEnvKey(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func isScrubbedNativeEnvKey(key string) bool {
+	if strings.HasPrefix(key, "ANTHROPIC_") || strings.HasPrefix(key, "CLAUDE_CODE_") {
+		return true
+	}
+	_, blocked := scrubbedNativeEnvKeys[key]
+	return blocked
+}
+
+// ValidateAgyAppDataRel rejects empty, absolute, separator, control-char, or
+// dot/parent paths for agy --app-data-dir so it matches pkg/dialect/acp
+// (single clean relative subdir name; passing an absolute path breaks
 // session/new with JSON-RPC -32603).
 func ValidateAgyAppDataRel(rel string) error {
 	if rel == "" {
 		return fmt.Errorf("%w: empty value", ErrInvalidAgyAppDataDir)
 	}
-	if hasUnsafeChars(rel) || strings.ContainsRune(rel, '\\') {
+	if hasUnsafeChars(rel) {
 		return fmt.Errorf("%w: unsafe characters in %q", ErrInvalidAgyAppDataDir, rel)
 	}
-	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") {
+	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, `\`) {
 		return fmt.Errorf("%w: %q", ErrInvalidAgyAppDataDir, rel)
 	}
-	for _, seg := range strings.Split(rel, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("%w: invalid segment in %q", ErrInvalidAgyAppDataDir, rel)
-		}
+	if strings.ContainsRune(rel, '/') || strings.ContainsRune(rel, '\\') {
+		return fmt.Errorf("%w: must be a relative subdirectory name without separators: %q", ErrInvalidAgyAppDataDir, rel)
+	}
+	if rel == "." || rel == ".." {
+		return fmt.Errorf("%w: invalid name %q", ErrInvalidAgyAppDataDir, rel)
 	}
 	return nil
 }

@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_native_binding
     ON sessions(provider, account_id, account_generation, native_id)
     WHERE native_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_server_state
+    ON sessions(server_id, state);
 
 CREATE TABLE IF NOT EXISTS turns (
     turn_id            TEXT PRIMARY KEY,
@@ -90,6 +92,8 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_active_session
     ON turns(session_id)
     WHERE state IN (0, 1, 2);
+CREATE INDEX IF NOT EXISTS idx_turns_server_state
+    ON turns(server_id, state);
 
 CREATE TABLE IF NOT EXISTS leases (
     lease_id      TEXT PRIMARY KEY,
@@ -125,6 +129,7 @@ CREATE TABLE IF NOT EXISTS activities (
 CREATE INDEX IF NOT EXISTS idx_activities_session_seq ON activities(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_activities_turn_seq    ON activities(turn_id, seq);
 CREATE INDEX IF NOT EXISTS idx_activities_account_seq ON activities(account_id, seq);
+CREATE INDEX IF NOT EXISTS idx_activities_server_seq  ON activities(server_id, seq);
 
 CREATE TABLE IF NOT EXISTS import_checkpoints (
     checkpoint_id    TEXT PRIMARY KEY,

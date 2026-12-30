@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,7 +52,7 @@ func (c *Conn) readLoop() {
 					Raw:    raw,
 				}
 				select {
-				case c.notifQueue <- notif:
+				case c.notifQueue <- notifItem{notif: notif}:
 				case <-c.closedCh:
 					return
 				default:
@@ -160,6 +161,41 @@ func (c *Conn) sendErrorResponseNonBlocking(id ID, rpcErr *RPCError) {
 	}
 }
 
+// DrainNotifications waits until all notifications queued before this call
+// have finished executing in OnNotification. It returns nil immediately when
+// no OnNotification handler is configured.
+func (c *Conn) DrainNotifications(ctx context.Context) error {
+	if c.notifQueue == nil {
+		return nil
+	}
+	select {
+	case <-c.closedCh:
+		return ErrConnClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	barrier := make(chan struct{})
+	select {
+	case c.notifQueue <- notifItem{barrier: barrier}:
+	case <-c.closedCh:
+		return ErrConnClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	select {
+	case <-barrier:
+		return nil
+	case <-c.closedCh:
+		return ErrConnClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (c *Conn) notifWorker() {
 	gid := c.registerWorker()
 	defer c.unregisterWorker(gid)
@@ -167,13 +203,17 @@ func (c *Conn) notifWorker() {
 		select {
 		case <-c.closedCh:
 			return
-		case n := <-c.notifQueue:
+		case item := <-c.notifQueue:
 			select {
 			case <-c.closedCh:
 				return
 			default:
 			}
-			c.opts.OnNotification(n)
+			if item.barrier != nil {
+				close(item.barrier)
+				continue
+			}
+			c.opts.OnNotification(item.notif)
 		}
 	}
 }

@@ -56,13 +56,13 @@ func TestCapabilityMatrixAndDialects(t *testing.T) {
 }
 
 func TestAgyRejectsAbsoluteAndTraversalAppDataDir(t *testing.T) {
-	bad := []string{"", "/abs/path", "../escape", "a/../b", "a\\b", ".", "a//b", "bad\x00name"}
+	bad := []string{"", "/abs/path", "../escape", "a/../b", "a/b", "custom/app-data", "a\\b", ".", "..", "a//b", "bad\x00name"}
 	for _, rel := range bad {
 		if err := account.ValidateAgyAppDataRel(rel); !errors.Is(err, account.ErrInvalidAgyAppDataDir) {
 			t.Fatalf("ValidateAgyAppDataRel(%q) = %v, want ErrInvalidAgyAppDataDir", rel, err)
 		}
 	}
-	for _, rel := range []string{"antigravity-cli", "custom/app-data"} {
+	for _, rel := range []string{"antigravity-cli", "custom-app-data"} {
 		if err := account.ValidateAgyAppDataRel(rel); err != nil {
 			t.Fatalf("ValidateAgyAppDataRel(%q) unexpected error: %v", rel, err)
 		}
@@ -320,5 +320,57 @@ func TestClaudeBackendEnvAndSecretRedaction(t *testing.T) {
 	}
 	if _, err := mgr.Resolve(ctx, nativeAcct.AccountID, nativeAcct.Generation); !errors.Is(err, account.ErrBackendEnvNativeForbidden) {
 		t.Fatalf("expected ErrBackendEnvNativeForbidden, got %v", err)
+	}
+}
+
+func TestScrubNativeEnv(t *testing.T) {
+	input := []string{
+		"HOME=/Users/tester",
+		"PATH=/usr/bin:/bin",
+		"USER=tester",
+		"LANG=en_US.UTF-8",
+		"TMPDIR=/tmp",
+		"XDG_CONFIG_HOME=/Users/tester/.config",
+		"SSH_AUTH_SOCK=/tmp/ssh.sock",
+		"HTTPS_PROXY=http://127.0.0.1:8080",
+		"__CF_USER_TEXT_ENCODING=0x1F5:0:0",
+		"openai_api_key=lowercase-preserved",
+		"ANTHROPIC_API_KEY=drop-1",
+		"ANTHROPIC_BASE_URL=drop-2",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=drop-3",
+		"CLAUDE_CODE_USE_BEDROCK=drop-4",
+		"CLAUDECODE=1",
+		"OPENAI_API_KEY=drop-5",
+		"OPENAI_BASE_URL=drop-6",
+		"CODEX_HOME=/drop/codex",
+		"CLAUDE_CONFIG_DIR=/drop/claude",
+		"GROK_HOME=/drop/grok",
+		"GEMINI_API_KEY=drop-7",
+		"GOOGLE_API_KEY=drop-8",
+		"XAI_API_KEY=drop-9",
+	}
+	orig := slices.Clone(input)
+	got := account.ScrubNativeEnv(input)
+
+	want := []string{
+		"HOME=/Users/tester",
+		"PATH=/usr/bin:/bin",
+		"USER=tester",
+		"LANG=en_US.UTF-8",
+		"TMPDIR=/tmp",
+		"XDG_CONFIG_HOME=/Users/tester/.config",
+		"SSH_AUTH_SOCK=/tmp/ssh.sock",
+		"HTTPS_PROXY=http://127.0.0.1:8080",
+		"__CF_USER_TEXT_ENCODING=0x1F5:0:0",
+		"openai_api_key=lowercase-preserved",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ScrubNativeEnv mismatch:\n got=%v\nwant=%v", got, want)
+	}
+	if !slices.Equal(input, orig) {
+		t.Fatalf("ScrubNativeEnv mutated caller slice:\n got=%v\norig=%v", input, orig)
+	}
+	if empty := account.ScrubNativeEnv(nil); empty == nil || len(empty) != 0 {
+		t.Fatalf("ScrubNativeEnv(nil) = %#v, want non-nil empty slice", empty)
 	}
 }

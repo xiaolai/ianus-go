@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -16,6 +17,24 @@ const (
 	ServerRestarting ServerState = 3
 	ServerStopped    ServerState = 4
 )
+
+// String returns the canonical snake_case name of s.
+func (s ServerState) String() string {
+	switch s {
+	case ServerStarting:
+		return "starting"
+	case ServerReady:
+		return "ready"
+	case ServerDegraded:
+		return "degraded"
+	case ServerRestarting:
+		return "restarting"
+	case ServerStopped:
+		return "stopped"
+	default:
+		return fmt.Sprintf("ServerState(%d)", s)
+	}
+}
 
 // ServerEvent enumerates events driving StepServer.
 type ServerEvent uint8
@@ -50,6 +69,22 @@ const (
 	SessionClosed   SessionState = 3
 )
 
+// String returns the canonical snake_case name of s.
+func (s SessionState) String() string {
+	switch s {
+	case SessionActive:
+		return "active"
+	case SessionDetached:
+		return "detached"
+	case SessionResuming:
+		return "resuming"
+	case SessionClosed:
+		return "closed"
+	default:
+		return fmt.Sprintf("SessionState(%d)", s)
+	}
+}
+
 // SessionEvent enumerates events driving StepSession.
 type SessionEvent uint8
 
@@ -74,6 +109,28 @@ const (
 	TurnCancelled        TurnState = 5
 	TurnLost             TurnState = 6
 )
+
+// String returns the canonical snake_case name of t.
+func (t TurnState) String() string {
+	switch t {
+	case TurnRunning:
+		return "running"
+	case TurnAwaitingApproval:
+		return "awaiting_approval"
+	case TurnInterrupting:
+		return "interrupting"
+	case TurnCompleted:
+		return "completed"
+	case TurnFailed:
+		return "failed"
+	case TurnCancelled:
+		return "cancelled"
+	case TurnLost:
+		return "lost"
+	default:
+		return fmt.Sprintf("TurnState(%d)", t)
+	}
+}
 
 // IsTerminal reports whether t is Completed, Failed, Cancelled, or Lost.
 func (t TurnState) IsTerminal() bool {
@@ -118,6 +175,18 @@ const (
 	IsolationNative   IsolationMode = 1
 )
 
+// String returns the canonical snake_case name of m.
+func (m IsolationMode) String() string {
+	switch m {
+	case IsolationIsolated:
+		return "isolated"
+	case IsolationNative:
+		return "native"
+	default:
+		return fmt.Sprintf("IsolationMode(%d)", m)
+	}
+}
+
 // AuthState represents an account's recorded authentication status.
 type AuthState uint8
 
@@ -128,6 +197,24 @@ const (
 	AuthUnverified AuthState = 3
 	AuthLoggedOut  AuthState = 4
 )
+
+// String returns the canonical snake_case name of a.
+func (a AuthState) String() string {
+	switch a {
+	case AuthUnknown:
+		return "unknown"
+	case AuthLoggedIn:
+		return "logged_in"
+	case AuthExpired:
+		return "expired"
+	case AuthUnverified:
+		return "unverified"
+	case AuthLoggedOut:
+		return "logged_out"
+	default:
+		return fmt.Sprintf("AuthState(%d)", a)
+	}
+}
 
 // AdmitReason identifies why AdmitAccount allowed or rejected an account.
 type AdmitReason uint8

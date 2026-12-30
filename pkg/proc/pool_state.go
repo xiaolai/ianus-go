@@ -85,17 +85,19 @@ func (p *Pool) Stop(ctx context.Context, key ServerKey) error {
 
 		var ident ProcessIdentity
 		var closeErr error
+		cleanupCtx, cancel := p.cleanupTimeoutCtx(ctx)
 		if srv != nil {
 			ident = srv.Identity()
 			srv.setState(state.ServerStopped)
 			closeErr = srv.Close(ctx)
 			if p.cfg.LeaseStore != nil {
 				if leaseID := srv.getLeaseID(); leaseID != "" {
-					_ = p.cfg.LeaseStore.ReleaseLease(ctx, leaseID, LeaseStatusReleased)
+					_ = p.cfg.LeaseStore.ReleaseLease(cleanupCtx, leaseID, LeaseStatusReleased)
 				}
 			}
 		}
-		p.notifyState(ctx, serverID, key, ident, dec, attempts, "", nil)
+		p.notifyState(cleanupCtx, serverID, key, ident, dec, attempts, "", nil)
+		cancel()
 		return closeErr
 	}
 }

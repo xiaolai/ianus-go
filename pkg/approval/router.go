@@ -161,7 +161,7 @@ func (r *Router) Pending(filter Filter) []PendingRequest {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	var out []PendingRequest
+	out := make([]PendingRequest, 0)
 	for _, e := range r.entries {
 		if e.resolved || !matchesFilter(e.req, filter) {
 			continue
@@ -229,6 +229,7 @@ func (r *Router) finishEntryLocked(id string, e *entry, res Result) {
 	r.resolvedOrder = append(r.resolvedOrder, id)
 	for len(r.resolvedOrder) > maxResolvedTombstones {
 		evictID := r.resolvedOrder[0]
+		r.resolvedOrder[0] = ""
 		r.resolvedOrder = r.resolvedOrder[1:]
 		if victim, ok := r.entries[evictID]; ok && victim.resolved {
 			delete(r.entries, evictID)

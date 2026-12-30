@@ -369,3 +369,133 @@ func TestCommitBeforeBroadcastAndRollbackSuppressesCallback(t *testing.T) {
 		t.Fatalf("LastSeq after rollback = (%d, %v), want (1, nil)", last, err)
 	}
 }
+
+func TestHardeningLatestSeqMaxSeqEmptySlicesAndIndexes(t *testing.T) {
+	ctx := context.Background()
+	store, dbPath, clk := openTestStore(t, Options{})
+
+	// Fresh DB creates -wal/-shm during migration and marks walTightened once.
+	if !store.walTightened.Load() {
+		t.Fatalf("expected walTightened=true after Open on fresh WAL DB")
+	}
+
+	// Empty store: LatestSeq == 0 and list/read methods return non-nil empty slices.
+	latest, err := store.LatestSeq(ctx)
+	if err != nil || latest != 0 {
+		t.Fatalf("empty LatestSeq = (%d, %v), want (0, nil)", latest, err)
+	}
+	emptyActs, err := store.ReadFrom(ctx, 0, ActivityFilter{}, 10)
+	if err != nil || emptyActs == nil || len(emptyActs) != 0 {
+		t.Fatalf("empty ReadFrom = (%#v, %v), want non-nil empty slice", emptyActs, err)
+	}
+	emptyLeases, err := store.ListActiveLeases(ctx)
+	if err != nil || emptyLeases == nil || len(emptyLeases) != 0 {
+		t.Fatalf("empty ListActiveLeases = (%#v, %v), want non-nil empty slice", emptyLeases, err)
+	}
+	emptyAccts, err := store.ListAccounts(ctx, "")
+	if err != nil || emptyAccts == nil || len(emptyAccts) != 0 {
+		t.Fatalf("empty ListAccounts = (%#v, %v), want non-nil empty slice", emptyAccts, err)
+	}
+
+	// Insert 5 activities and verify LatestSeq + MaxSeq upper bound.
+	for range 5 {
+		clk.Advance(time.Millisecond)
+		if _, err := store.CommitActivity(ctx, ActivityRecord{
+			ServerID: "srv-idx",
+			Level:    LevelL0,
+			Kind:     "ping",
+		}, nil); err != nil {
+			t.Fatalf("CommitActivity: %v", err)
+		}
+	}
+	latest, err = store.LatestSeq(ctx)
+	if err != nil || latest != 5 {
+		t.Fatalf("LatestSeq = (%d, %v), want (5, nil)", latest, err)
+	}
+	bounded, err := store.ReadFrom(ctx, 1, ActivityFilter{MaxSeq: 3}, 10)
+	if err != nil || len(bounded) != 2 || bounded[0].Seq != 2 || bounded[1].Seq != 3 {
+		t.Fatalf("ReadFrom(1, MaxSeq=3) = (%+v, %v), want seqs [2,3]", bounded, err)
+	}
+	emptyBounded, err := store.ReadFrom(ctx, 3, ActivityFilter{MaxSeq: 3}, 10)
+	if err != nil || emptyBounded == nil || len(emptyBounded) != 0 {
+		t.Fatalf("ReadFrom(3, MaxSeq=3) = (%#v, %v), want non-nil empty slice", emptyBounded, err)
+	}
+	if _, err := store.ReadFrom(ctx, 0, ActivityFilter{MaxSeq: -1}, 10); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("negative MaxSeq err = %v, want ErrInvalidInput", err)
+	}
+
+	// Verify all three hardening indexes exist and are selected by EXPLAIN QUERY PLAN.
+	planCases := []struct {
+		index string
+		query string
+		args  []any
+	}{
+		{
+			index: "idx_activities_server_seq",
+			query: `EXPLAIN QUERY PLAN SELECT seq FROM activities WHERE server_id = ? AND seq > ? ORDER BY seq ASC`,
+			args:  []any{"srv-idx", 0},
+		},
+		{
+			index: "idx_sessions_server_state",
+			query: `EXPLAIN QUERY PLAN SELECT session_id FROM sessions WHERE server_id = ? AND state = ?`,
+			args:  []any{"srv-idx", SessionActive},
+		},
+		{
+			index: "idx_turns_server_state",
+			query: `EXPLAIN QUERY PLAN SELECT turn_id FROM turns WHERE server_id = ? AND state = ?`,
+			args:  []any{"srv-idx", TurnRunning},
+		},
+	}
+	for _, tc := range planCases {
+		var name string
+		if err := store.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name=?`, tc.index).Scan(&name); err != nil {
+			t.Fatalf("missing index %s: %v", tc.index, err)
+		}
+		rows, err := store.db.QueryContext(ctx, tc.query, tc.args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN for %s: %v", tc.index, err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, notUsed int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+				_ = rows.Close()
+				t.Fatalf("scan plan for %s: %v", tc.index, err)
+			}
+			plan.WriteString(detail)
+			plan.WriteByte('\n')
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close plan rows for %s: %v", tc.index, err)
+		}
+		if !strings.Contains(plan.String(), tc.index) {
+			t.Fatalf("query plan did not use %s:\n%s", tc.index, plan.String())
+		}
+	}
+
+	// Verify reopen after checkpoint tightens newly created -wal/-shm once on first commit.
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := Open(dbPath, Options{Clock: clk})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if _, err := reopened.CommitActivity(ctx, ActivityRecord{Level: LevelL0, Kind: "after-reopen"}, nil); err != nil {
+		t.Fatalf("CommitActivity after reopen: %v", err)
+	}
+	if !reopened.walTightened.Load() {
+		t.Fatalf("expected walTightened=true after first commit on reopened DB")
+	}
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("%s perm = %o, want 0600", p, fi.Mode().Perm())
+		}
+	}
+}

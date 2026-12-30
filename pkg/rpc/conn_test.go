@@ -660,3 +660,207 @@ func TestNotificationQueueFullClosesConnFailClosed(t *testing.T) {
 		t.Fatalf("conn.Err() = %v, want ErrInboundQueueFull", conn.Err())
 	}
 }
+
+func TestDrainNotificationsWaitsForPriorHandlersAndNilHandler(t *testing.T) {
+	t.Run("nil_handler_returns_nil", func(t *testing.T) {
+		clientRW, peerRW := newPipePair()
+		defer func() { _ = peerRW.Close() }()
+		conn := rpc.NewConn(clientRW, rpc.ConnOptions{})
+		defer func() { _ = conn.Close() }()
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := conn.DrainNotifications(canceledCtx); err != nil {
+			t.Fatalf("DrainNotifications with nil OnNotification = %v, want nil", err)
+		}
+	})
+
+	t.Run("barrier_waits_for_slow_notifications", func(t *testing.T) {
+		clientRW, peerRW := newPipePair()
+		defer func() { _ = peerRW.Close() }()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		var mu sync.Mutex
+		var completed []string
+
+		conn := rpc.NewConn(clientRW, rpc.ConnOptions{
+			InboundQueueSize: 4,
+			OnNotification: func(n rpc.IncomingNotification) {
+				if n.Method == "slow/1" {
+					close(entered)
+					<-release
+				}
+				mu.Lock()
+				completed = append(completed, n.Method)
+				mu.Unlock()
+			},
+		})
+		defer func() {
+			releaseOnce.Do(func() { close(release) })
+			_ = conn.Close()
+		}()
+
+		_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"slow/1"}`+"\n"+
+			`{"jsonrpc":"2.0","method":"fast/2"}`+"\n")
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for slow/1")
+		}
+		// Give readLoop a moment to enqueue fast/2 before DrainNotifications enqueues the barrier.
+		time.Sleep(25 * time.Millisecond)
+
+		drainDone := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			drainDone <- conn.DrainNotifications(ctx)
+		}()
+
+		select {
+		case err := <-drainDone:
+			t.Fatalf("DrainNotifications returned before slow/1 completed: %v", err)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case err := <-drainDone:
+			if err != nil {
+				t.Fatalf("DrainNotifications failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for DrainNotifications")
+		}
+
+		mu.Lock()
+		got := strings.Join(completed, ",")
+		mu.Unlock()
+		if got != "slow/1,fast/2" {
+			t.Fatalf("completed notifications = %q, want slow/1,fast/2 (barrier must not invoke OnNotification)", got)
+		}
+	})
+}
+
+func TestDrainNotificationsCanceledCtxAndCloseUnblock(t *testing.T) {
+	t.Run("canceled_ctx_before_and_during_wait", func(t *testing.T) {
+		clientRW, peerRW := newPipePair()
+		defer func() { _ = peerRW.Close() }()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		conn := rpc.NewConn(clientRW, rpc.ConnOptions{
+			InboundQueueSize: 2,
+			OnNotification: func(_ rpc.IncomingNotification) {
+				select {
+				case <-entered:
+				default:
+					close(entered)
+				}
+				<-release
+			},
+		})
+		defer func() {
+			releaseOnce.Do(func() { close(release) })
+			_ = conn.Close()
+		}()
+
+		preCanceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := conn.DrainNotifications(preCanceled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled DrainNotifications = %v, want context.Canceled", err)
+		}
+
+		_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"block/1"}`+"\n")
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for block/1")
+		}
+
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer shortCancel()
+		if err := conn.DrainNotifications(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timed-out DrainNotifications = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("close_unblocks_waiting_barrier_and_full_enqueue", func(t *testing.T) {
+		for _, fillQueue := range []bool{false, true} {
+			name := "wait_on_barrier"
+			if fillQueue {
+				name = "wait_on_enqueue"
+			}
+			t.Run(name, func(t *testing.T) {
+				clientRW, peerRW := newPipePair()
+				defer func() { _ = peerRW.Close() }()
+
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var releaseOnce sync.Once
+				conn := rpc.NewConn(clientRW, rpc.ConnOptions{
+					InboundQueueSize: 1,
+					OnNotification: func(_ rpc.IncomingNotification) {
+						select {
+						case <-entered:
+						default:
+							close(entered)
+						}
+						<-release
+					},
+				})
+
+				_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"block/1"}`+"\n")
+				select {
+				case <-entered:
+				case <-time.After(2 * time.Second):
+					releaseOnce.Do(func() { close(release) })
+					_ = conn.Close()
+					t.Fatal("timed out waiting for block/1")
+				}
+				if fillQueue {
+					_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","method":"fill/2"}`+"\n")
+					time.Sleep(25 * time.Millisecond)
+				}
+
+				drainErr := make(chan error, 1)
+				go func() {
+					drainErr <- conn.DrainNotifications(context.Background())
+				}()
+				time.Sleep(25 * time.Millisecond)
+
+				closeDone := make(chan error, 1)
+				go func() {
+					closeDone <- conn.Close()
+				}()
+
+				select {
+				case err := <-drainErr:
+					if !errors.Is(err, rpc.ErrConnClosed) {
+						releaseOnce.Do(func() { close(release) })
+						t.Fatalf("DrainNotifications after Close = %v, want ErrConnClosed", err)
+					}
+				case <-time.After(2 * time.Second):
+					releaseOnce.Do(func() { close(release) })
+					t.Fatal("DrainNotifications deadlocked on Close")
+				}
+				releaseOnce.Do(func() { close(release) })
+				select {
+				case err := <-closeDone:
+					if err != nil {
+						t.Fatalf("Close failed: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("Close deadlocked with pending DrainNotifications")
+				}
+
+				if err := conn.DrainNotifications(context.Background()); !errors.Is(err, rpc.ErrConnClosed) {
+					t.Fatalf("DrainNotifications on closed Conn = %v, want ErrConnClosed", err)
+				}
+			})
+		}
+	})
+}

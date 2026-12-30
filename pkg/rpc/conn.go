@@ -36,6 +36,11 @@ type inboundTask struct {
 	req IncomingRequest
 }
 
+type notifItem struct {
+	notif   IncomingNotification
+	barrier chan struct{}
+}
+
 // Conn is a bounded, full-duplex JSON-RPC 2.0 connection over an NDJSON stream.
 type Conn struct {
 	rw     io.ReadWriteCloser
@@ -50,7 +55,7 @@ type Conn struct {
 
 	writeCh    chan writeItem
 	reqQueue   chan inboundTask
-	notifQueue chan IncomingNotification
+	notifQueue chan notifItem
 
 	mu         sync.Mutex
 	closing    bool
@@ -93,7 +98,7 @@ func NewConn(rw io.ReadWriteCloser, opts ConnOptions) *Conn {
 		workerGIDs: make(map[uint64]struct{}),
 	}
 	if opts.OnNotification != nil {
-		c.notifQueue = make(chan IncomingNotification, opts.InboundQueueSize)
+		c.notifQueue = make(chan notifItem, opts.InboundQueueSize)
 	}
 
 	if rw == nil {

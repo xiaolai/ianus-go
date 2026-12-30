@@ -103,7 +103,7 @@ func (s *Store) listLeases(ctx context.Context, activeOnly bool) ([]LeaseRecord,
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []LeaseRecord
+	out := make([]LeaseRecord, 0)
 	for rows.Next() {
 		var (
 			rec      LeaseRecord
@@ -169,14 +169,18 @@ func (s *Store) ReadFrom(ctx context.Context, afterSeq int64, filter ActivityFil
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
-	if afterSeq < 0 || limit < 0 {
-		return nil, fmt.Errorf("%w: afterSeq and limit must be non-negative", ErrInvalidInput)
+	if afterSeq < 0 || filter.MaxSeq < 0 || limit < 0 {
+		return nil, fmt.Errorf("%w: afterSeq, maxSeq, and limit must be non-negative", ErrInvalidInput)
 	}
 	if limit == 0 {
 		limit = DefaultReadLimit
 	}
 	conds := []string{"seq > ?"}
 	args := []any{afterSeq}
+	if filter.MaxSeq > 0 {
+		conds = append(conds, "seq <= ?")
+		args = append(args, filter.MaxSeq)
+	}
 	if filter.ServerID != "" {
 		conds = append(conds, "server_id = ?")
 		args = append(args, filter.ServerID)
@@ -221,7 +225,7 @@ LIMIT ?`
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []ActivityRecord
+	out := make([]ActivityRecord, 0)
 	for rows.Next() {
 		var (
 			rec          ActivityRecord
@@ -248,12 +252,17 @@ LIMIT ?`
 
 // LastSeq returns the highest committed activity seq, or 0 if empty.
 func (s *Store) LastSeq(ctx context.Context) (int64, error) {
+	return s.LatestSeq(ctx)
+}
+
+// LatestSeq returns the highest committed activity seq, or 0 if empty.
+func (s *Store) LatestSeq(ctx context.Context) (int64, error) {
 	if err := s.checkOpen(); err != nil {
 		return 0, err
 	}
 	var seq int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM activities`).Scan(&seq); err != nil {
-		return 0, fmt.Errorf("journal: last seq: %w", err)
+		return 0, fmt.Errorf("journal: latest seq: %w", err)
 	}
 	return seq, nil
 }

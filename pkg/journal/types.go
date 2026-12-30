@@ -97,70 +97,70 @@ type Tx struct {
 
 // AccountRecord mirrors the accounts table.
 type AccountRecord struct {
-	AccountID      string
-	Provider       string
-	IsolationMode  uint8
-	ProfileDir     string
-	Generation     int64
-	AuthState      uint8
-	IdentityDigest string
-	Quarantined    bool
-	QuarantineNote string
-	BackendEnvRef  string
-	CreatedAt      int64
-	UpdatedAt      int64
+	AccountID      string `json:"account_id"`
+	Provider       string `json:"provider"`
+	IsolationMode  uint8  `json:"isolation_mode"`
+	ProfileDir     string `json:"profile_dir"`
+	Generation     int64  `json:"generation"`
+	AuthState      uint8  `json:"auth_state"`
+	IdentityDigest string `json:"identity_digest"`
+	Quarantined    bool   `json:"quarantined"`
+	QuarantineNote string `json:"quarantine_note"`
+	BackendEnvRef  string `json:"backend_env_ref"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
 }
 
 // ServerRecord mirrors the servers table.
 type ServerRecord struct {
-	ServerID        string
-	Dialect         string
-	Provider        string
-	AccountID       string
-	IsolationScope  string
-	State           uint8
-	RestartAttempts uint64
-	LastError       string
-	PID             int
-	PGID            int
-	OSStartTime     uint64
-	StartedAt       int64
-	UpdatedAt       int64
+	ServerID        string `json:"server_id"`
+	Dialect         string `json:"dialect"`
+	Provider        string `json:"provider"`
+	AccountID       string `json:"account_id"`
+	IsolationScope  string `json:"isolation_scope"`
+	State           uint8  `json:"state"`
+	RestartAttempts uint64 `json:"restart_attempts"`
+	LastError       string `json:"last_error"`
+	PID             int    `json:"pid"`
+	PGID            int    `json:"pgid"`
+	OSStartTime     uint64 `json:"os_start_time"`
+	StartedAt       int64  `json:"started_at"`
+	UpdatedAt       int64  `json:"updated_at"`
 }
 
 // SessionRecord mirrors the sessions table.
 type SessionRecord struct {
-	SessionID         string
-	ServerID          string
-	AccountID         string
-	Provider          string
-	Dialect           string
-	AccountGeneration int64
-	NativeID          string
-	IsolationMode     uint8
-	CWD               string
-	State             uint8
-	CreatedAt         int64
-	UpdatedAt         int64
+	SessionID         string `json:"session_id"`
+	ServerID          string `json:"server_id"`
+	AccountID         string `json:"account_id"`
+	Provider          string `json:"provider"`
+	Dialect           string `json:"dialect"`
+	AccountGeneration int64  `json:"account_generation"`
+	NativeID          string `json:"native_id"`
+	IsolationMode     uint8  `json:"isolation_mode"`
+	CWD               string `json:"cwd"`
+	State             uint8  `json:"state"`
+	CreatedAt         int64  `json:"created_at"`
+	UpdatedAt         int64  `json:"updated_at"`
 }
 
 // TurnRecord mirrors the turns table.
 type TurnRecord struct {
-	TurnID            string
-	SessionID         string
-	ServerID          string
-	AccountID         string
-	AccountGeneration int64
-	Principal         string
-	RequestID         string
-	RequestDigest     [32]byte
-	State             uint8
-	CommittedOutput   bool
-	ErrorCode         string
-	ErrorMessage      string
-	StartedAt         int64
-	CompletedAt       *int64
-	UpdatedAt         int64
+	TurnID            string   `json:"turn_id"`
+	SessionID         string   `json:"session_id"`
+	ServerID          string   `json:"server_id"`
+	AccountID         string   `json:"account_id"`
+	AccountGeneration int64    `json:"account_generation"`
+	Principal         string   `json:"principal"`
+	RequestID         string   `json:"request_id"`
+	RequestDigest     [32]byte `json:"request_digest"`
+	State             uint8    `json:"state"`
+	CommittedOutput   bool     `json:"committed_output"`
+	ErrorCode         string   `json:"error_code"`
+	ErrorMessage      string   `json:"error_message"`
+	StartedAt         int64    `json:"started_at"`
+	CompletedAt       *int64   `json:"completed_at"`
+	UpdatedAt         int64    `json:"updated_at"`
 }
 
 // TurnTransition updates an existing turn and appends redacted activities in
@@ -179,16 +179,16 @@ type TurnTransition struct {
 
 // LeaseRecord mirrors the leases table.
 type LeaseRecord struct {
-	LeaseID     string
-	ServerID    string
-	TurnID      string
-	PID         int
-	PGID        int
-	OSStartTime uint64
-	LockKey     string
-	Status      string
-	AcquiredAt  int64
-	ReleasedAt  *int64
+	LeaseID     string `json:"lease_id"`
+	ServerID    string `json:"server_id"`
+	TurnID      string `json:"turn_id"`
+	PID         int    `json:"pid"`
+	PGID        int    `json:"pgid"`
+	OSStartTime uint64 `json:"os_start_time"`
+	LockKey     string `json:"lock_key"`
+	Status      string `json:"status"`
+	AcquiredAt  int64  `json:"acquired_at"`
+	ReleasedAt  *int64 `json:"released_at"`
 }
 
 // ActivityRecord mirrors the activities table.
@@ -209,12 +209,14 @@ type ActivityRecord struct {
 }
 
 // ActivityFilter filters ReadFrom queries. Nil MaxLevel matches all levels.
+// MaxSeq bounds seq inclusively (seq <= MaxSeq) when > 0; 0 means unbounded.
 type ActivityFilter struct {
 	ServerID  string
 	SessionID string
 	TurnID    string
 	AccountID string
 	MaxLevel  *uint8
+	MaxSeq    int64
 	Kinds     []string
 }
 
@@ -238,12 +240,12 @@ type ImportCheckpointRecord struct {
 
 // ReconcileReport summarizes startup crash reconciliation changes.
 type ReconcileReport struct {
-	CheckedLeases      int
-	LostLeases         int
-	LostTurns          int
-	DetachedServers    int
-	DetachedSessions   int
-	StaleLocksReleased int
+	CheckedLeases      int `json:"checked_leases"`
+	LostLeases         int `json:"lost_leases"`
+	LostTurns          int `json:"lost_turns"`
+	DetachedServers    int `json:"detached_servers"`
+	DetachedSessions   int `json:"detached_sessions"`
+	StaleLocksReleased int `json:"stale_locks_released"`
 }
 
 func isTurnActive(st uint8) bool {

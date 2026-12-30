@@ -193,13 +193,15 @@ func (p *Pool) spawnAndCommit(
 	if p.cfg.LeaseStore != nil {
 		leaseID, err = p.cfg.LeaseStore.AcquireLease(ctx, serverID, "", srv.Identity(), "server:"+key.String())
 		if err != nil {
-			_ = srv.Close(ctx)
+			cleanupCtx, cancel := p.cleanupTimeoutCtx(ctx)
+			defer cancel()
+			_ = srv.Close(cleanupCtx)
 			p.mu.Lock()
 			dec := p.stepLocked(e, state.EvServerHandshakeFail, err)
 			attempts, lastErr := e.attempts, e.lastErr
 			finishStart()
 			p.mu.Unlock()
-			p.notifyState(ctx, serverID, key, ProcessIdentity{}, dec, attempts, lastErr, err)
+			p.notifyState(cleanupCtx, serverID, key, ProcessIdentity{}, dec, attempts, lastErr, err)
 			return nil, false, fmt.Errorf("proc: acquire lease: %w", err)
 		}
 		srv.setLeaseID(leaseID)
@@ -210,10 +212,12 @@ func (p *Pool) spawnAndCommit(
 		p.mu.Unlock()
 		// Close subprocess and release lease before closing startCh so StopAll
 		// never returns while this in-flight spawn is still tearing down.
-		_ = srv.Close(ctx)
+		cleanupCtx, cancel := p.cleanupTimeoutCtx(ctx)
+		_ = srv.Close(cleanupCtx)
 		if p.cfg.LeaseStore != nil && leaseID != "" {
-			_ = p.cfg.LeaseStore.ReleaseLease(ctx, leaseID, LeaseStatusReleased)
+			_ = p.cfg.LeaseStore.ReleaseLease(cleanupCtx, leaseID, LeaseStatusReleased)
 		}
+		cancel()
 		p.mu.Lock()
 		finishStart()
 		p.mu.Unlock()
@@ -228,13 +232,16 @@ func (p *Pool) spawnAndCommit(
 		e.server = nil
 		attempts, lastErr := e.attempts, e.lastErr
 		p.mu.Unlock()
+		cleanupCtx, cancel := p.cleanupTimeoutCtx(ctx)
+		defer cancel()
+		_ = srv.Close(cleanupCtx)
 		if p.cfg.LeaseStore != nil && leaseID != "" {
-			_ = p.cfg.LeaseStore.ReleaseLease(ctx, leaseID, LeaseStatusLost)
+			_ = p.cfg.LeaseStore.ReleaseLease(cleanupCtx, leaseID, LeaseStatusLost)
 		}
 		p.mu.Lock()
 		finishStart()
 		p.mu.Unlock()
-		p.notifyState(ctx, serverID, key, srv.Identity(), dec, attempts, lastErr, failErr)
+		p.notifyState(cleanupCtx, serverID, key, srv.Identity(), dec, attempts, lastErr, failErr)
 		return nil, false, failErr
 	}
 
@@ -299,6 +306,14 @@ func (p *Pool) List() []ServerSnapshot {
 		out = append(out, snap)
 	}
 	return out
+}
+
+func (p *Pool) cleanupTimeoutCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	grace := p.cfg.KillGrace
+	if grace <= 0 {
+		grace = DefaultKillGrace
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), grace+5*time.Second)
 }
 
 func (p *Pool) allocServerID() string {

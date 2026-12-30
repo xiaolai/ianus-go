@@ -303,3 +303,14 @@ func TestFailTurnAndContextCancelCleanup(t *testing.T) {
 		t.Fatalf("res2.Err = %v, want ErrTurnCancelled", res2.Err)
 	}
 }
+
+func TestPendingReturnsNonNilEmptySlice(t *testing.T) {
+	r := approval.NewRouter(nil)
+	got := r.Pending(approval.Filter{})
+	if got == nil || len(got) != 0 {
+		t.Fatalf("Pending() on empty router = %#v, want non-nil empty slice", got)
+	}
+	if listed := r.ListPending(""); listed == nil || len(listed) != 0 {
+		t.Fatalf("ListPending(\"\") on empty router = %#v, want non-nil empty slice", listed)
+	}
+}

@@ -121,7 +121,7 @@ func (s *Store) ListAccounts(ctx context.Context, provider string) ([]AccountRec
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []AccountRecord
+	out := make([]AccountRecord, 0)
 	for rows.Next() {
 		rec, err := scanAccount(rows)
 		if err != nil {

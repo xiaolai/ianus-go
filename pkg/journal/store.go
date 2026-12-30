@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/state"
@@ -21,14 +22,15 @@ func (systemClock) Now() time.Time { return time.Now().UTC() }
 
 // Store is a single-writer pure-Go SQLite WAL store.
 type Store struct {
-	path     string
-	isMemory bool
-	db       *sql.DB
-	writeMu  sync.Mutex
-	closedMu sync.RWMutex
-	closed   bool
-	clock    state.Clock
-	redact   RedactFunc
+	path         string
+	isMemory     bool
+	db           *sql.DB
+	writeMu      sync.Mutex
+	closedMu     sync.RWMutex
+	closed       bool
+	walTightened atomic.Bool
+	clock        state.Clock
+	redact       RedactFunc
 }
 
 // Open initializes (or reopens) the SQLite WAL journal at path with 0o700
@@ -80,17 +82,17 @@ func Open(path string, opts Options) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if !isMemory {
-		tightenDBFileModes(absPath)
-	}
-
-	return &Store{
+	st := &Store{
 		path:     absPath,
 		isMemory: isMemory,
 		db:       db,
 		clock:    clock,
 		redact:   opts.Redact,
-	}, nil
+	}
+	if !isMemory && tightenDBFileModes(absPath) {
+		st.walTightened.Store(true)
+	}
+	return st, nil
 }
 
 func preparePrivateDBPath(path string) (string, error) {
@@ -124,12 +126,25 @@ func preparePrivateDBPath(path string) (string, error) {
 	return absPath, nil
 }
 
-func tightenDBFileModes(absPath string) {
-	for _, p := range []string{absPath, absPath + "-wal", absPath + "-shm"} {
-		if _, err := os.Stat(p); err == nil {
-			_ = os.Chmod(p, 0o600)
-		}
+func tightenDBFileModes(absPath string) bool {
+	if _, err := os.Stat(absPath); err == nil {
+		_ = os.Chmod(absPath, 0o600)
 	}
+	return tightenWALFileModes(absPath)
+}
+
+func tightenWALFileModes(absPath string) bool {
+	walReady := false
+	if _, err := os.Stat(absPath + "-wal"); err == nil {
+		_ = os.Chmod(absPath+"-wal", 0o600)
+		walReady = true
+	}
+	shmReady := false
+	if _, err := os.Stat(absPath + "-shm"); err == nil {
+		_ = os.Chmod(absPath+"-shm", 0o600)
+		shmReady = true
+	}
+	return walReady && shmReady
 }
 
 func buildDSN(absPath string, isMemory bool, busy time.Duration) string {
@@ -212,8 +227,8 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 	if err := sqlTx.Commit(); err != nil {
 		return mapSQLiteErr(fmt.Errorf("journal: commit tx: %w", err))
 	}
-	if !s.isMemory {
-		tightenDBFileModes(s.path)
+	if !s.isMemory && !s.walTightened.Load() && tightenWALFileModes(s.path) {
+		s.walTightened.Store(true)
 	}
 	return nil
 }

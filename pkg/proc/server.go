@@ -118,7 +118,10 @@ func startServer(ctx context.Context, opts serverOptions) (*Server, error) {
 	pid := cmd.Process.Pid
 	// Fast-exiting processes may exit before start-time inspection completes;
 	// keep 0 (fail-closed in IsSameProcessAlive) so waitLoop reports the exit code.
-	startTime, err := processStartTime(ctx, pid)
+	// Detach from caller cancellation so an already-canceled ctx never records 0.
+	stCtx, stCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer stCancel()
+	startTime, err := processStartTime(stCtx, pid)
 	if err != nil {
 		startTime = 0
 	}
@@ -183,9 +186,11 @@ func (s *Server) waitLoop() {
 	close(s.leaderExited)
 
 	// If leader crashed unexpectedly, clean up any orphaned grandchildren in -pgid
-	// so they neither linger nor keep stderr/stdout pipes open.
+	// so they neither linger nor keep stderr/stdout pipes open, then close stdinW.
+	// Leave stdoutR open until Close so callers can drain trailing stdout frames.
 	if !s.closing.Load() {
 		s.cleanupGroup(time.Now().Add(crashCleanupGrace), false, context.Background())
+		s.closeStdinW()
 	}
 
 	s.waitStderrDrain()
