@@ -51,6 +51,8 @@ func runCLI(args []string, stdout, stderr io.Writer) error {
 		return cmdReplay(ctx, rest, stdout, stderr)
 	case "doctor":
 		return cmdDoctor(ctx, rest, stdout, stderr)
+	case "account":
+		return cmdAccount(ctx, rest, stdout, stderr)
 	case "probe":
 		return cmdProbe(ctx, rest, stdout, stderr)
 	case "version", "--version", "-v":
@@ -65,13 +67,20 @@ func runCLI(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
-func parseFlags(fs *flag.FlagSet, args []string) (bool, error) {
+func parseFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Writer) (bool, error) {
+	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(stdout)
+			fs.Usage()
 			return true, nil
 		}
-		return false, err
+		fs.SetOutput(stderr)
+		_, _ = fmt.Fprintln(stderr, err)
+		fs.Usage()
+		return false, &exitCodeError{code: 2, err: err}
 	}
+	fs.SetOutput(stderr)
 	return false, nil
 }
 
@@ -99,7 +108,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	model := fs.String("model", "", "model override")
 	binary := fs.String("binary", "", "binary path override")
 	asJSON := fs.Bool("json", false, "emit JSON output")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))

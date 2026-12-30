@@ -105,10 +105,22 @@ func TestRunCLIHelpExitsZero(t *testing.T) {
 		{"replay", "--help"},
 		{"cancel", "--help"},
 		{"doctor", "--help"},
+		{"account", "--help"},
+		{"account", "list", "--help"},
+		{"account", "register", "--help"},
+		{"account", "logout", "--help"},
+		{"account", "quarantine", "--help"},
+		{"probe", "--help"},
 	} {
 		var stdout, stderr bytes.Buffer
 		if err := runCLI(args, &stdout, &stderr); err != nil {
 			t.Fatalf("runCLI(%v) returned err=%v stderr=%q", args, err, stderr.String())
+		}
+		if stdout.Len() == 0 {
+			t.Fatalf("runCLI(%v) wrote empty stdout; expected usage on stdout", args)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("runCLI(%v) unexpectedly wrote to stderr: %q", args, stderr.String())
 		}
 	}
 }
@@ -301,7 +313,10 @@ func TestCLIBinarySmokeAndModeMismatch(t *testing.T) {
 		t.Fatalf("invalid JSON stdout: %v (%q)", uErr, stdout)
 	}
 	if res.State != state.TurnCancelled {
-		t.Fatalf("expected TurnCancelled, got %d", res.State)
+		t.Fatalf("expected TurnCancelled, got %s", res.State.String())
+	}
+	if !strings.Contains(string(stdout), `"state":"cancelled"`) {
+		t.Fatalf("expected stringified turn state JSON, got %s", stdout)
 	}
 
 	// Mode mismatch fails closed.

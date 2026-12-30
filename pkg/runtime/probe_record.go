@@ -26,8 +26,10 @@ func (rt *Runtime) buildProbeRecordAndObs(
 	merged.AccountID = acct.AccountID
 	merged.Provider = acct.Provider
 	merged.Generation = acct.Generation
+	merged.Mode = acct.Mode
 	merged.Scope = nonEmptyScope(obs.Scope)
 	merged.TTL = ttl
+	merged.TTLSeconds = int64(ttl / time.Second)
 	stale := next.Stale || (obsOK && obs.Stale && next.HasSnapshot)
 	merged.Stale = stale
 	if merged.Windows == nil {
@@ -155,7 +157,7 @@ func (rt *Runtime) buildProbeActivities(acct account.Account, obs quota.Observat
 	return acts
 }
 
-func (rt *Runtime) observationFromRecord(rec journal.AccountProbeRecord, provider account.Provider, stale bool) quota.Observation {
+func (rt *Runtime) observationFromRecord(rec journal.AccountProbeRecord, provider account.Provider, mode state.IsolationMode, stale bool) quota.Observation {
 	wins := []quota.QuotaWindow{}
 	if len(rec.WindowsJSON) > 0 {
 		_ = json.Unmarshal(rec.WindowsJSON, &wins)
@@ -196,6 +198,7 @@ func (rt *Runtime) observationFromRecord(rec journal.AccountProbeRecord, provide
 		AccountID:     rec.AccountID,
 		Provider:      provider,
 		Generation:    rec.Generation,
+		Mode:          mode,
 		Source:        quota.Source(rec.Source),
 		Scope:         quota.Scope(rec.Scope),
 		ScopeKey:      rec.ScopeKey,
@@ -203,6 +206,7 @@ func (rt *Runtime) observationFromRecord(rec journal.AccountProbeRecord, provide
 		ObservedAt:    obsAt,
 		FetchedAt:     time.Unix(0, rec.FetchedAt).UTC(),
 		TTL:           time.Duration(rec.TTLNS),
+		TTLSeconds:    int64(time.Duration(rec.TTLNS) / time.Second),
 		Stale:         stale,
 		Windows:       wins,
 		Balance:       bal,

@@ -51,7 +51,7 @@ func cmdPS(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
 	if fs.NArg() != 0 {
@@ -115,7 +115,7 @@ func streamActivities(ctx context.Context, name string, args []string, stdout, s
 	if allowFollow {
 		fs.BoolVar(&follow, "follow", false, "stream new events until interrupted")
 	}
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
 	if fs.NArg() != 0 {
@@ -178,12 +178,12 @@ func streamActivities(ctx context.Context, name string, args []string, stdout, s
 	}
 }
 
-func cmdCancel(_ context.Context, args []string, _ io.Writer, stderr io.Writer) error {
+func cmdCancel(_ context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	_ = fs.String("home", "", "runtime home directory (default $HOME/.codices)")
 	turnID := fs.String("turn", "", "turn ID to cancel")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
 	if strings.TrimSpace(*turnID) == "" {
@@ -197,7 +197,7 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	fs.SetOutput(stderr)
 	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
 	if fs.NArg() != 0 {
@@ -267,5 +267,5 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor|probe|version> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: ianus <run|ps|tail|cancel|replay|doctor|account|probe|version> [flags]")
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/quota"
+	"github.com/xiaolai/ianus-go/pkg/quota/plugins"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
@@ -48,16 +49,21 @@ func cmdProbeWithRunner(ctx context.Context, args []string, runner quota.Runner,
 	noPersist := fs.Bool("no-persist", false, "dry probe without writing SQLite or Activity Bus")
 	strict := fs.Bool("strict", false, "exit 1 if any observation is error or unavailable")
 	timeoutFlag := fs.String("timeout", "", "per-provider probe timeout override (e.g. 15s)")
+	gravitasFlag := fs.Bool("gravitas", false, "query loopback Gravitas multi-account agy plugin")
+	gravitasURL := fs.String("gravitas-url", "", "loopback-only Gravitas base URL override (default http://127.0.0.1:8787)")
+	gravitasTokenFile := fs.String("gravitas-token-file", "", "explicit Gravitas bearer token file path")
 	asJSON := fs.Bool("json", false, "emit []quota.Observation JSON")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return &exitCodeError{code: 2, err: err}
+	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
+		return err
 	}
 	if fs.NArg() != 0 {
 		return &exitCodeError{code: 2, err: fmt.Errorf("probe accepts no positional arguments")}
+	}
+	if strings.TrimSpace(*gravitasURL) != "" {
+		if _, err := plugins.RequireLoopbackURL(*gravitasURL); err != nil {
+			return &exitCodeError{code: 2, err: fmt.Errorf("invalid --gravitas-url: %w", err)}
+		}
 	}
 
 	var filterProvider account.Provider
@@ -117,6 +123,20 @@ func cmdProbeWithRunner(ctx context.Context, args []string, runner quota.Runner,
 	}
 	if err != nil {
 		return err
+	}
+	if *gravitasFlag && (filterProvider == "" || filterProvider == account.ProviderAgy) {
+		gObs, gModes := probeGravitasAccounts(ctx, gravitasProbeOptions{
+			baseURL:   *gravitasURL,
+			tokenFile: *gravitasTokenFile,
+			timeout:   timeout,
+		})
+		if modes == nil {
+			modes = make(map[string]string, len(gModes))
+		}
+		for k, v := range gModes {
+			modes[k] = v
+		}
+		obs = append(obs, gObs...)
 	}
 	if obs == nil {
 		obs = []quota.Observation{}
