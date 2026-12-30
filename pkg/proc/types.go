@@ -130,6 +130,7 @@ type RedactFunc func(string) string
 
 // PoolConfig configures Pool lifecycle, teardown, redaction, and persistence hooks.
 type PoolConfig struct {
+	IDPrefix   string // optional server ID prefix (defaults to "srv")
 	Backoff    state.BackoffPolicy
 	KillGrace  time.Duration
 	StderrCap  int // defaults to DefaultStderrRingBytes (256 KiB)

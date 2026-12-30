@@ -247,56 +247,116 @@ func TestDuplicateAndUnmatchedIDsFailClosedAndBoundedQueue(t *testing.T) {
 	}
 }
 
+type blockingWriteRWC struct {
+	io.ReadWriteCloser
+	writeStarted chan struct{}
+	startOnce    sync.Once
+	releaseWrite chan struct{}
+	releaseOnce  sync.Once
+}
+
+func (b *blockingWriteRWC) Write(p []byte) (int, error) {
+	b.startOnce.Do(func() { close(b.writeStarted) })
+	<-b.releaseWrite
+	return b.ReadWriteCloser.Write(p)
+}
+
+func (b *blockingWriteRWC) release() {
+	b.releaseOnce.Do(func() { close(b.releaseWrite) })
+}
+
+func (b *blockingWriteRWC) Close() error {
+	b.release()
+	return b.ReadWriteCloser.Close()
+}
+
 func TestWriteQueueFullAndMissingRequestHandler(t *testing.T) {
-	clientRW, peerRW := newPipePair()
+	rawClientRW, peerRW := newPipePair()
 	defer func() { _ = peerRW.Close() }()
 
-	// Do NOT read from peerRW initially so writeLoop blocks on pipe and fills WriteQueueSize=1.
+	clientRW := &blockingWriteRWC{
+		ReadWriteCloser: rawClientRW,
+		writeStarted:    make(chan struct{}),
+		releaseWrite:    make(chan struct{}),
+	}
 	conn := rpc.NewConn(clientRW, rpc.ConnOptions{
 		WriteQueueSize: 1,
 	})
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		clientRW.release()
+		_ = conn.Close()
+	}()
 
-	// First Notify enters writeLoop and blocks on pipe; second fills WriteQueueSize=1; third hits ErrWriteQueueFull.
+	// First Notify enters writeLoop and blocks inside Write deterministically.
+	nCtx, nCancel := context.WithCancel(context.Background())
+	defer nCancel()
+
 	var notifyWG sync.WaitGroup
-	notifyWG.Add(2)
-	ctx1, c1 := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer c1()
+	notifyWG.Add(3)
 	go func() {
 		defer notifyWG.Done()
-		_ = conn.Notify(ctx1, "n1", nil)
+		_ = conn.Notify(nCtx, "n1", nil)
 	}()
-	time.Sleep(5 * time.Millisecond)
-
-	ctx2, c2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer c2()
-	go func() {
-		defer notifyWG.Done()
-		_ = conn.Notify(ctx2, "n2", nil)
-	}()
-	time.Sleep(5 * time.Millisecond)
-
-	if err := conn.Notify(context.Background(), "n3", nil); !errors.Is(err, rpc.ErrWriteQueueFull) {
-		t.Fatalf("expected ErrWriteQueueFull, got %v", err)
+	select {
+	case <-clientRW.writeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for writeLoop to block on first write")
 	}
-	defer notifyWG.Wait()
 
-	// Drain peerRW and verify OnRequest == nil returns -32601 Method not found.
+	// Race two concurrent Notifys against WriteQueueSize=1: exactly one fills
+	// the queue and waits on nCtx; the other must immediately hit ErrWriteQueueFull.
+	errs := make(chan error, 2)
+	for _, method := range []string{"n2", "n3"} {
+		go func(m string) {
+			defer notifyWG.Done()
+			errs <- conn.Notify(nCtx, m, nil)
+		}(method)
+	}
+
+	select {
+	case err := <-errs:
+		if !errors.Is(err, rpc.ErrWriteQueueFull) {
+			t.Fatalf("expected ErrWriteQueueFull, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ErrWriteQueueFull")
+	}
+
+	// Cancel blocked Notifys, then drain peerRW and release writeLoop before
+	// testing OnRequest == nil so the -32601 reply is never dropped on a full queue.
+	nCancel()
+	notifyWG.Wait()
+
+	drained := make(chan struct{})
 	errRespCh := make(chan int, 1)
 	go func() {
 		sc := bufio.NewScanner(peerRW)
+		seen := 0
 		for sc.Scan() {
 			var env struct {
-				ID    rpc.ID        `json:"id"`
-				Error *rpc.RPCError `json:"error"`
+				ID     rpc.ID        `json:"id"`
+				Method string        `json:"method"`
+				Error  *rpc.RPCError `json:"error"`
 			}
 			_ = json.Unmarshal(sc.Bytes(), &env)
+			if env.Method == "n1" || env.Method == "n2" || env.Method == "n3" {
+				seen++
+				if seen == 2 {
+					close(drained)
+				}
+			}
 			if env.Error != nil && env.ID == rpc.IntID(55) {
 				errRespCh <- env.Error.Code
 				return
 			}
 		}
 	}()
+	clientRW.release()
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queued notifications to drain")
+	}
 
 	_, _ = io.WriteString(peerRW, `{"jsonrpc":"2.0","id":55,"method":"unknown/cb"}`+"\n")
 	select {
