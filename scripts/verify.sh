@@ -27,7 +27,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "[1/7] gofmt check"
+echo "[1/8] gofmt check"
 UNFORMATTED="$(gofmt -l .)"
 if [[ -n "$UNFORMATTED" ]]; then
   echo "unformatted Go files:" >&2
@@ -35,47 +35,70 @@ if [[ -n "$UNFORMATTED" ]]; then
   exit 1
 fi
 
-echo "[2/7] go vet ./..."
+echo "[2/8] go vet ./..."
 go vet ./...
 
 if [[ "$SKIP_LINT" -eq 0 ]]; then
-  echo "[3/7] golangci-lint run ./..."
+  echo "[3/8] golangci-lint run ./..."
   if ! command -v golangci-lint >/dev/null 2>&1; then
     echo "golangci-lint not found on PATH (pass --skip-lint only on hosts without it)" >&2
     exit 1
   fi
   golangci-lint run ./...
 else
-  echo "[3/7] golangci-lint skipped (--skip-lint)"
+  echo "[3/8] golangci-lint skipped (--skip-lint)"
 fi
 
-echo "[4/7] go test -race -count=1 ./..."
+echo "[4/8] go test -race -count=1 ./..."
 go test -race -count=1 ./...
 
 if [[ "$FAST" -eq 0 ]]; then
-  echo "[5/7] fuzz smoke (5s each)"
+  echo "[5/8] fuzz smoke (5s each)"
   go test -run=^$ -fuzz=^FuzzFramer$ -fuzztime=5s ./pkg/rpc
   go test -run=^$ -fuzz=^FuzzRedactText$ -fuzztime=5s ./pkg/activity
 else
-  echo "[5/7] fuzz smoke skipped (--fast)"
+  echo "[5/8] fuzz smoke skipped (--fast)"
 fi
 
-echo "[6/7] external consumer module (tests/consumer)"
+echo "[6/8] external consumer and contrib modules"
 (
   cd "$REPO_ROOT/tests/consumer"
   go vet ./...
   go test -race -count=1 ./...
 )
+(
+  cd "$REPO_ROOT/contrib/jetstream"
+  go vet ./...
+  go test -race -count=1 ./...
+)
+(
+  cd "$REPO_ROOT/contrib/cliproxy"
+  go vet ./...
+  go test -race -count=1 ./...
+)
+
+echo "[7/8] Windows cross-compile check (GOOS=windows GOARCH=amd64)"
+GOOS=windows GOARCH=amd64 go build ./...
+(
+  cd "$REPO_ROOT/contrib/jetstream"
+  GOOS=windows GOARCH=amd64 go build ./...
+)
+(
+  cd "$REPO_ROOT/contrib/cliproxy"
+  GOOS=windows GOARCH=amd64 go build ./...
+)
 
 if [[ "$FAST" -eq 0 ]]; then
-  echo "[7/7] govulncheck ./..."
+  echo "[8/8] govulncheck ./..."
   if command -v govulncheck >/dev/null 2>&1; then
     govulncheck ./...
+    (cd "$REPO_ROOT/contrib/jetstream" && govulncheck ./...)
+    (cd "$REPO_ROOT/contrib/cliproxy" && govulncheck ./...)
   else
     echo "govulncheck not installed; skipped"
   fi
 else
-  echo "[7/7] govulncheck skipped (--fast)"
+  echo "[8/8] govulncheck skipped (--fast)"
 fi
 
 if [[ "$LIVE" -eq 1 ]]; then
