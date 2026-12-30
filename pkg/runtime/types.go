@@ -54,6 +54,8 @@ type Config struct {
 	Registry             *dialect.Registry
 	BinaryOverrides      map[account.Provider]string
 	QuotaRunner          quota.Runner
+	AgyLockPath          string // overrides default <HomeDir>/locks/agy-auth.lock for native agy probes
+	ReadOnly             bool   // open an existing journal read-only without creating or migrating
 	SkipStartupReconcile bool
 }
 

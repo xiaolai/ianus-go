@@ -99,37 +99,12 @@ func (rt *Runtime) applyCodexRateLimitsSignal(ctx context.Context, sig passiveQu
 		return
 	}
 	acct := accountFromJournal(acctRec)
-	existing, hasExisting, err := rt.store.GetAccountProbe(ctx, sig.accountID, string(quota.ScopeAccount), "")
-	if err != nil {
-		return
-	}
-
-	curState := probeStateFromRecord(existing, hasExisting, acct.Generation)
 	eventNS := nonNegUint64(sig.receivedAt.UTC().UnixNano())
-	pObs := eventNS
-	if rl.Exhausted {
-		pObs = max(eventNS, curState.ObservedAt)
-	}
 	remBP, hasVal := quota.SelectSummaryWindow(rl.Windows, sig.receivedAt)
 	var pCdu uint64
 	if rl.Exhausted {
 		pCdu = cooldownUntilNS(sig.receivedAt, earliestReset(rl.Windows, sig.receivedAt), defaultQuota429Cooldown)
 	}
-	dec := model.ApplyPassiveSignal(
-		curState,
-		positiveGen(sig.generation),
-		pObs,
-		true,
-		hasVal,
-		remBP,
-		quota.DefaultLowThresholdBP,
-		rl.Exhausted,
-		pCdu,
-	)
-	if !dec.Applied {
-		return
-	}
-
 	obs := rt.sanitizeObservation(quota.Observation{
 		AccountID:    acct.AccountID,
 		Provider:     acct.Provider,
@@ -143,15 +118,41 @@ func (rt *Runtime) applyCodexRateLimitsSignal(ctx context.Context, sig passiveQu
 		Windows:      rl.Windows,
 		Balance:      rl.Balance,
 	})
-	rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, existing, hasExisting, dec.State, true, quota.DefaultTTL)
-	acts := rt.buildProbeActivities(acct, mergedObs)
 
 	rt.publishMu.Lock()
-	_, _, upsertErr := rt.store.UpsertAccountProbe(ctx, rec, acts, func(_ journal.AccountProbeRecord, committed []journal.ActivityRecord) {
-		rt.publishCommitted(committed)
-	})
+	_, _, _, mutateErr := rt.store.MutateAccountProbe(
+		ctx,
+		sig.accountID,
+		string(quota.ScopeAccount),
+		"",
+		func(prev journal.AccountProbeRecord, curGen int64, found bool) (journal.AccountProbeRecord, []journal.ActivityRecord, bool, error) {
+			if curGen != sig.generation {
+				return prev, nil, false, nil
+			}
+			curState := probeStateFromRecord(prev, found, acct.Generation)
+			dec := model.ApplyPassiveSignal(
+				curState,
+				positiveGen(sig.generation),
+				eventNS,
+				true,
+				hasVal,
+				remBP,
+				quota.DefaultLowThresholdBP,
+				rl.Exhausted,
+				pCdu,
+			)
+			if !dec.Applied {
+				return prev, nil, false, nil
+			}
+			rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, prev, found, dec.State, true, quota.DefaultTTL)
+			return rec, rt.buildProbeActivities(acct, mergedObs), true, nil
+		},
+		func(_ journal.AccountProbeRecord, committed []journal.ActivityRecord) {
+			rt.publishCommitted(committed)
+		},
+	)
 	rt.publishMu.Unlock()
-	if errors.Is(upsertErr, journal.ErrGenerationMismatch) {
+	if errors.Is(mutateErr, journal.ErrGenerationMismatch) {
 		return
 	}
 }
@@ -166,11 +167,6 @@ func (rt *Runtime) applyCodexAccountUpdatedSignal(ctx context.Context, sig passi
 		return
 	}
 	acct := accountFromJournal(acctRec)
-	existing, hasExisting, err := rt.store.GetAccountProbe(ctx, sig.accountID, string(quota.ScopeAccount), "")
-	if err != nil {
-		return
-	}
-	curState := probeStateFromRecord(existing, hasExisting, acct.Generation)
 	obs := rt.sanitizeObservation(quota.Observation{
 		AccountID:     acct.AccountID,
 		Provider:      acct.Provider,
@@ -183,16 +179,28 @@ func (rt *Runtime) applyCodexAccountUpdatedSignal(ctx context.Context, sig passi
 		Windows:       []quota.QuotaWindow{},
 		AccountStatus: status,
 	})
-	// Preserve existing snapshot windows/remaining% on account metadata updates.
-	rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, existing, hasExisting, curState, false, quota.DefaultTTL)
-	acts := rt.buildProbeActivities(acct, mergedObs)
 
 	rt.publishMu.Lock()
-	_, _, upsertErr := rt.store.UpsertAccountProbe(ctx, rec, acts, func(_ journal.AccountProbeRecord, committed []journal.ActivityRecord) {
-		rt.publishCommitted(committed)
-	})
+	_, _, _, mutateErr := rt.store.MutateAccountProbe(
+		ctx,
+		sig.accountID,
+		string(quota.ScopeAccount),
+		"",
+		func(prev journal.AccountProbeRecord, curGen int64, found bool) (journal.AccountProbeRecord, []journal.ActivityRecord, bool, error) {
+			if curGen != sig.generation {
+				return prev, nil, false, nil
+			}
+			curState := probeStateFromRecord(prev, found, acct.Generation)
+			// Preserve existing snapshot windows/remaining% on account metadata updates.
+			rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, prev, found, curState, false, quota.DefaultTTL)
+			return rec, rt.buildProbeActivities(acct, mergedObs), true, nil
+		},
+		func(_ journal.AccountProbeRecord, committed []journal.ActivityRecord) {
+			rt.publishCommitted(committed)
+		},
+	)
 	rt.publishMu.Unlock()
-	if errors.Is(upsertErr, journal.ErrGenerationMismatch) {
+	if errors.Is(mutateErr, journal.ErrGenerationMismatch) {
 		return
 	}
 }
@@ -203,30 +211,9 @@ func (rt *Runtime) recordTurnQuota429(ctx context.Context, at *activeTurn, reaso
 		return
 	}
 	acct := accountFromJournal(acctRec)
-	existing, hasExisting, err := rt.store.GetAccountProbe(ctx, acct.AccountID, string(quota.ScopeAccount), "")
-	if err != nil {
-		return
-	}
 	now := rt.now()
-	curState := probeStateFromRecord(existing, hasExisting, acct.Generation)
-	pObs := max(nonNegUint64(now.UTC().UnixNano()), curState.ObservedAt)
+	nowNS := nonNegUint64(now.UTC().UnixNano())
 	pCdu := cooldownUntilNS(now, nil, defaultQuota429Cooldown)
-
-	dec := model.ApplyPassiveSignal(
-		curState,
-		positiveGen(at.owner.Generation),
-		pObs,
-		false,
-		false,
-		model.UnknownBP,
-		quota.DefaultLowThresholdBP,
-		true,
-		pCdu,
-	)
-	if !dec.Applied {
-		return
-	}
-
 	obs := rt.sanitizeObservation(quota.Observation{
 		AccountID:    acct.AccountID,
 		Provider:     acct.Provider,
@@ -242,15 +229,43 @@ func (rt *Runtime) recordTurnQuota429(ctx context.Context, at *activeTurn, reaso
 			Reason: quota.SanitizeError(rt.sanitizeProbeText(reason)),
 		},
 	})
-	rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, existing, hasExisting, dec.State, false, quota.DefaultTTL)
-	acts := rt.buildProbeActivities(acct, mergedObs)
 
 	rt.publishMu.Lock()
-	_, _, upsertErr := rt.store.UpsertAccountProbe(ctx, rec, acts, func(_ journal.AccountProbeRecord, committed []journal.ActivityRecord) {
-		rt.publishCommitted(committed)
-	})
+	_, _, _, mutateErr := rt.store.MutateAccountProbe(
+		ctx,
+		acct.AccountID,
+		string(quota.ScopeAccount),
+		"",
+		func(prev journal.AccountProbeRecord, curGen int64, found bool) (journal.AccountProbeRecord, []journal.ActivityRecord, bool, error) {
+			if curGen != at.owner.Generation {
+				return prev, nil, false, nil
+			}
+			curState := probeStateFromRecord(prev, found, acct.Generation)
+			// Headerless 429 (!hasSig && hit429) advances pObs to preserve cooldown against current snapshot.
+			pObs := max(nowNS, curState.ObservedAt)
+			dec := model.ApplyPassiveSignal(
+				curState,
+				positiveGen(at.owner.Generation),
+				pObs,
+				false,
+				false,
+				model.UnknownBP,
+				quota.DefaultLowThresholdBP,
+				true,
+				pCdu,
+			)
+			if !dec.Applied {
+				return prev, nil, false, nil
+			}
+			rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, prev, found, dec.State, false, quota.DefaultTTL)
+			return rec, rt.buildProbeActivities(acct, mergedObs), true, nil
+		},
+		func(_ journal.AccountProbeRecord, committed []journal.ActivityRecord) {
+			rt.publishCommitted(committed)
+		},
+	)
 	rt.publishMu.Unlock()
-	if errors.Is(upsertErr, journal.ErrGenerationMismatch) {
+	if errors.Is(mutateErr, journal.ErrGenerationMismatch) {
 		return
 	}
 }

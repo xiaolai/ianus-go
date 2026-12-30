@@ -31,14 +31,15 @@ type pendingTurn struct {
 
 // Client drives one attached codex app-server stdio connection.
 type Client struct {
-	conn       *rpc.Conn
-	connCtx    context.Context
-	cancelConn context.CancelFunc
-	emitter    *dialect.Emitter
-	cb         dialect.Callbacks
-	clientName string
-	clientVer  string
-	wg         sync.WaitGroup
+	conn          *rpc.Conn
+	connCtx       context.Context
+	cancelConn    context.CancelFunc
+	emitter       *dialect.Emitter
+	cb            dialect.Callbacks
+	clientName    string
+	clientVer     string
+	frameScrubber accountFrameScrubber
+	wg            sync.WaitGroup
 
 	mu              sync.Mutex
 	sessions        map[string]string // nativeThreadID -> sessionID
@@ -80,7 +81,7 @@ func newClient(tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOp
 			if dir == rpc.ClientToServer {
 				label = dialect.DirectionClientToServer
 			}
-			c.emitter.RawFrame("", "", label, raw)
+			c.emitter.RawFrame("", "", label, c.frameScrubber.scrub(dir, raw))
 		},
 		OnMalformed: func(err error, raw json.RawMessage) {
 			c.emitter.ProtocolErr("", "", err, raw)

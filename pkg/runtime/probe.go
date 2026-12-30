@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"time"
@@ -56,6 +57,9 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 	if closed {
 		return quota.Observation{}, ErrRuntimeClosed
 	}
+	if rt.cfg.ReadOnly && !opts.NoPersist {
+		return quota.Observation{}, fmt.Errorf("runtime: cannot persist probe on read-only store: %w", journal.ErrInvalidInput)
+	}
 
 	acctRec, err := rt.store.GetAccount(ctx, accountID)
 	if err != nil {
@@ -84,6 +88,9 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 	}
 	if acct.Mode == state.IsolationNative {
 		req.Env = account.ScrubNativeEnv(os.Environ())
+		if rt.cfg.AgyLockPath != "" && acct.Provider == account.ProviderAgy {
+			req.LockPath = rt.cfg.AgyLockPath
+		}
 	}
 
 	probeCtx := context.WithValue(ctx, probeCtxKey{}, probeCtxMeta{
@@ -113,7 +120,6 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 	}
 
 	obs = rt.sanitizeObservation(obs)
-	isTimeout := obs.Cooldown != nil && obs.Cooldown.Kind == quota.CooldownTimeout
 
 	persistCtx := ctx
 	var cancelPersist context.CancelFunc
@@ -122,10 +128,64 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 		defer cancelPersist()
 	}
 
-	existing, hasExisting, err := rt.store.GetAccountProbe(persistCtx, acct.AccountID, string(quota.ScopeAccount), "")
-	if err != nil {
-		return quota.Observation{}, err
+	if opts.NoPersist {
+		var (
+			existing    journal.AccountProbeRecord
+			hasExisting bool
+		)
+		if rt.store.UserVersion() >= 2 {
+			existing, hasExisting, err = rt.store.GetAccountProbe(persistCtx, acct.AccountID, string(quota.ScopeAccount), "")
+			if err != nil {
+				return quota.Observation{}, err
+			}
+		}
+		_, mergedObs, _ := rt.reduceActiveProbe(acct, obs, existing, hasExisting, ttl, lowBP)
+		return mergedObs, nil
 	}
+
+	var mergedObs quota.Observation
+	rt.publishMu.Lock()
+	_, _, _, mutateErr := rt.store.MutateAccountProbe(
+		persistCtx,
+		acct.AccountID,
+		string(quota.ScopeAccount),
+		"",
+		func(prev journal.AccountProbeRecord, curGen int64, found bool) (journal.AccountProbeRecord, []journal.ActivityRecord, bool, error) {
+			if curGen != acct.Generation {
+				return prev, nil, false, journal.ErrGenerationMismatch
+			}
+			rec, merged, persist := rt.reduceActiveProbe(acct, obs, prev, found, ttl, lowBP)
+			mergedObs = merged
+			if !persist {
+				return prev, nil, false, nil
+			}
+			return rec, rt.buildProbeActivities(acct, merged), true, nil
+		},
+		func(_ journal.AccountProbeRecord, committed []journal.ActivityRecord) {
+			rt.publishCommitted(committed)
+		},
+	)
+	rt.publishMu.Unlock()
+	if errors.Is(mutateErr, journal.ErrGenerationMismatch) {
+		// Account was logged out or quarantined while probing; drop silently.
+		obs.Stale = true
+		return obs, nil
+	}
+	if mutateErr != nil {
+		return quota.Observation{}, mutateErr
+	}
+	return mergedObs, nil
+}
+
+func (rt *Runtime) reduceActiveProbe(
+	acct account.Account,
+	obs quota.Observation,
+	existing journal.AccountProbeRecord,
+	hasExisting bool,
+	ttl time.Duration,
+	lowBP int64,
+) (journal.AccountProbeRecord, quota.Observation, bool) {
+	isTimeout := obs.Cooldown != nil && obs.Cooldown.Kind == quota.CooldownTimeout
 	curState := probeStateFromRecord(existing, hasExisting, acct.Generation)
 	reqGen := positiveGen(acct.Generation)
 	fetchedNS := nonNegUint64(obs.FetchedAt.UTC().UnixNano())
@@ -147,24 +207,19 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 		if tDec.Applied {
 			curState = tDec.State
 		}
-		pObs := max(obsNS, curState.ObservedAt)
-		dec = model.ApplyActiveProbe(curState, reqGen, pObs, false, false, model.UnknownBP, lowBP)
+		dec = model.ApplyActiveProbe(curState, reqGen, obsNS, false, false, model.UnknownBP, lowBP)
 		if !dec.Applied {
 			dec = tDec
 		}
 	} else {
-		pObs := obsNS
-		if !obsOK && curState.HasSnapshot {
-			pObs = max(obsNS, curState.ObservedAt)
-		}
-		dec = model.ApplyActiveProbe(curState, reqGen, pObs, obsOK, hasVal, remBP, lowBP)
+		dec = model.ApplyActiveProbe(curState, reqGen, obsNS, obsOK, hasVal, remBP, lowBP)
 	}
 
 	if !dec.Applied && !isTimeout {
 		if hasExisting && existing.Generation == acct.Generation {
-			return rt.observationFromRecord(existing, acct.Provider, curState.Stale), nil
+			return existing, rt.observationFromRecord(existing, acct.Provider, curState.Stale), false
 		}
-		return obs, nil
+		return journal.AccountProbeRecord{}, obs, false
 	}
 
 	nextState := curState
@@ -172,26 +227,7 @@ func (rt *Runtime) ProbeAccount(ctx context.Context, accountID string, opts Prob
 		nextState = dec.State
 	}
 	rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, existing, hasExisting, nextState, obsOK, ttl)
-
-	if opts.NoPersist {
-		return mergedObs, nil
-	}
-
-	acts := rt.buildProbeActivities(acct, mergedObs)
-	rt.publishMu.Lock()
-	_, _, upsertErr := rt.store.UpsertAccountProbe(persistCtx, rec, acts, func(_ journal.AccountProbeRecord, committed []journal.ActivityRecord) {
-		rt.publishCommitted(committed)
-	})
-	rt.publishMu.Unlock()
-	if errors.Is(upsertErr, journal.ErrGenerationMismatch) {
-		// Account was logged out or quarantined while probing; drop silently.
-		mergedObs.Stale = true
-		return mergedObs, nil
-	}
-	if upsertErr != nil {
-		return quota.Observation{}, upsertErr
-	}
-	return mergedObs, nil
+	return rec, mergedObs, true
 }
 
 // ProbeAll lists all persisted accounts and probes them concurrently using
@@ -227,6 +263,9 @@ func (rt *Runtime) GetQuotaSnapshot(ctx context.Context, accountID string) ([]qu
 	acctRec, err := rt.store.GetAccount(ctx, accountID)
 	if err != nil {
 		return nil, err
+	}
+	if rt.store.UserVersion() < 2 {
+		return []quota.Observation{}, nil
 	}
 	rows, err := rt.store.ListAccountProbes(ctx, accountID)
 	if err != nil {

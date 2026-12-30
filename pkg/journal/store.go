@@ -24,6 +24,8 @@ func (systemClock) Now() time.Time { return time.Now().UTC() }
 type Store struct {
 	path         string
 	isMemory     bool
+	readOnly     bool
+	userVersion  int
 	db           *sql.DB
 	writeMu      sync.Mutex
 	closedMu     sync.RWMutex
@@ -83,11 +85,12 @@ func Open(path string, opts Options) (*Store, error) {
 		return nil, err
 	}
 	st := &Store{
-		path:     absPath,
-		isMemory: isMemory,
-		db:       db,
-		clock:    clock,
-		redact:   opts.Redact,
+		path:        absPath,
+		isMemory:    isMemory,
+		userVersion: SchemaVersion,
+		db:          db,
+		clock:       clock,
+		redact:      opts.Redact,
 	}
 	if !isMemory && tightenDBFileModes(absPath) {
 		st.walTightened.Store(true)
@@ -171,6 +174,12 @@ func buildDSN(absPath string, isMemory bool, busy time.Duration) string {
 // Path returns the resolved database path (or ":memory:").
 func (s *Store) Path() string { return s.path }
 
+// ReadOnly reports whether the store was opened with OpenReadOnly.
+func (s *Store) ReadOnly() bool { return s.readOnly }
+
+// UserVersion returns the SQLite PRAGMA user_version observed when opened.
+func (s *Store) UserVersion() int { return s.userVersion }
+
 // Close closes the underlying SQLite connection. Safe to call multiple times.
 func (s *Store) Close() error {
 	s.writeMu.Lock()
@@ -208,6 +217,9 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 
 	if err := s.checkOpen(); err != nil {
 		return err
+	}
+	if s.readOnly {
+		return fmt.Errorf("%w: store is read-only", ErrInvalidInput)
 	}
 	sqlTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
