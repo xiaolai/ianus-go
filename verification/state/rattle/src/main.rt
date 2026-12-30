@@ -1,0 +1,348 @@
+#[derive(Copy, Clone)]
+pub struct ServerDecision {
+    pub valid: u64,
+    pub next_state: u64,
+    pub detach: u64,
+    pub replay: u64,
+    pub attempt_op: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct SessionDecision {
+    pub valid: u64,
+    pub next_state: u64,
+    pub fenced: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct TurnDecision {
+    pub valid: u64,
+    pub next_state: u64,
+    pub next_committed: u64,
+    pub replay_allowed: u64,
+    pub fail_approvals: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct AccountDecision {
+    pub allowed: u64,
+    pub reason: u64,
+}
+
+#[total]
+pub fn server_step(cur: u64, ev: u64, attempts: u64, max_attempts: u64) -> ServerDecision
+    ensures { result.valid ≤ 1 }
+    ensures { result.next_state ≤ 4 }
+    ensures { result.detach ≤ 1 }
+    ensures { result.replay ≡ 0 }
+    ensures { result.attempt_op ≤ 2 }
+    ensures { cur ≡ 4 → result.next_state ≡ 4 }
+    ensures { (cur ≤ 2) × (ev ≡ 4) → (result.detach ≡ 1) × (result.replay ≡ 0) }
+    ensures { (cur ≤ 2) × (ev ≡ 4) × (max_attempts ≤ attempts) → (result.next_state ≡ 4) × (result.attempt_op ≡ 0) }
+    ensures { (cur ≡ 3) × (ev ≡ 5) × (max_attempts < attempts) → result.next_state ≡ 4 }
+    ensures { (cur ≡ 3) × (ev ≡ 5) × (max_attempts ≡ 0) → result.next_state ≡ 4 }
+{
+    if (cur > 4) | (ev > 7) {
+        ServerDecision { valid: 0, next_state: 4, detach: 0, replay: 0, attempt_op: 0 }
+    } else if cur == 4 {
+        if ev == 6 {
+            ServerDecision { valid: 1, next_state: 4, detach: 0, replay: 0, attempt_op: 0 }
+        } else {
+            ServerDecision { valid: 0, next_state: 4, detach: 0, replay: 0, attempt_op: 0 }
+        }
+    } else if ev == 6 {
+        ServerDecision { valid: 1, next_state: 4, detach: 1, replay: 0, attempt_op: 0 }
+    } else if cur == 0 {
+        if ev == 0 {
+            ServerDecision { valid: 1, next_state: 1, detach: 0, replay: 0, attempt_op: 2 }
+        } else if (ev == 1) | (ev == 4) {
+            if attempts < max_attempts {
+                ServerDecision { valid: 1, next_state: 3, detach: 1, replay: 0, attempt_op: 1 }
+            } else {
+                ServerDecision { valid: 1, next_state: 4, detach: 1, replay: 0, attempt_op: 0 }
+            }
+        } else {
+            ServerDecision { valid: 0, next_state: 0, detach: 0, replay: 0, attempt_op: 0 }
+        }
+    } else if cur == 1 {
+        if ev == 2 {
+            ServerDecision { valid: 1, next_state: 2, detach: 0, replay: 0, attempt_op: 0 }
+        } else if ev == 4 {
+            if attempts < max_attempts {
+                ServerDecision { valid: 1, next_state: 3, detach: 1, replay: 0, attempt_op: 1 }
+            } else {
+                ServerDecision { valid: 1, next_state: 4, detach: 1, replay: 0, attempt_op: 0 }
+            }
+        } else {
+            ServerDecision { valid: 0, next_state: 1, detach: 0, replay: 0, attempt_op: 0 }
+        }
+    } else if cur == 2 {
+        if ev == 3 {
+            ServerDecision { valid: 1, next_state: 1, detach: 0, replay: 0, attempt_op: 2 }
+        } else if ev == 4 {
+            if attempts < max_attempts {
+                ServerDecision { valid: 1, next_state: 3, detach: 1, replay: 0, attempt_op: 1 }
+            } else {
+                ServerDecision { valid: 1, next_state: 4, detach: 1, replay: 0, attempt_op: 0 }
+            }
+        } else {
+            ServerDecision { valid: 0, next_state: 2, detach: 0, replay: 0, attempt_op: 0 }
+        }
+    } else {
+        if ev == 5 {
+            if (max_attempts > 0) & (attempts <= max_attempts) {
+                ServerDecision { valid: 1, next_state: 0, detach: 0, replay: 0, attempt_op: 0 }
+            } else {
+                ServerDecision { valid: 1, next_state: 4, detach: 0, replay: 0, attempt_op: 0 }
+            }
+        } else if ev == 7 {
+            ServerDecision { valid: 1, next_state: 3, detach: 0, replay: 0, attempt_op: 0 }
+        } else {
+            ServerDecision { valid: 0, next_state: 3, detach: 0, replay: 0, attempt_op: 0 }
+        }
+    }
+}
+
+#[total]
+pub fn session_step(
+    cur: u64,
+    ev: u64,
+    gen_match: u64,
+    native_conflict: u64,
+    quarantined: u64,
+) -> SessionDecision
+    ensures { result.valid ≤ 1 }
+    ensures { result.next_state ≤ 3 }
+    ensures { result.fenced ≤ 1 }
+    ensures { cur ≡ 3 → result.next_state ≡ 3 }
+    ensures { gen_match ≡ 0 → result.next_state ≡ 3 }
+    ensures { quarantined ≡ 1 → result.next_state ≡ 3 }
+    ensures { (cur ≤ 2) × (ev ≡ 5) → result.next_state ≡ 3 }
+    ensures { (cur ≤ 2) × (native_conflict ≡ 1) × (ev ≡ 1) → result.valid ≡ 0 }
+    ensures { (cur ≤ 2) × (native_conflict ≡ 1) × (ev ≡ 2) → (result.valid ≡ 0) × ((result.next_state ≡ 1) ⊎ (result.next_state ≡ 3) ⊎ (cur ≡ 0)) }
+{
+    if (cur > 3) | (ev > 5) | (gen_match > 1) | (native_conflict > 1) | (quarantined > 1) {
+        SessionDecision { valid: 0, next_state: 3, fenced: 0 }
+    } else if cur == 3 {
+        if (ev == 4) | (ev == 5) {
+            SessionDecision { valid: 1, next_state: 3, fenced: 0 }
+        } else {
+            SessionDecision { valid: 0, next_state: 3, fenced: 0 }
+        }
+    } else if ev == 4 {
+        SessionDecision { valid: 1, next_state: 3, fenced: 0 }
+    } else if ev == 5 {
+        SessionDecision { valid: 1, next_state: 3, fenced: 1 }
+    } else if (gen_match == 0) | (quarantined == 1) {
+        if (ev == 0) | (ev == 3) {
+            SessionDecision { valid: 1, next_state: 3, fenced: 1 }
+        } else {
+            SessionDecision { valid: 0, next_state: 3, fenced: 1 }
+        }
+    } else if cur == 0 {
+        if ev == 0 {
+            SessionDecision { valid: 1, next_state: 1, fenced: 0 }
+        } else {
+            SessionDecision { valid: 0, next_state: 0, fenced: 0 }
+        }
+    } else if cur == 1 {
+        if ev == 0 {
+            SessionDecision { valid: 1, next_state: 1, fenced: 0 }
+        } else if ev == 1 {
+            if native_conflict == 0 {
+                SessionDecision { valid: 1, next_state: 2, fenced: 0 }
+            } else {
+                SessionDecision { valid: 0, next_state: 1, fenced: 0 }
+            }
+        } else {
+            SessionDecision { valid: 0, next_state: 1, fenced: 0 }
+        }
+    } else {
+        if (ev == 0) | (ev == 3) {
+            SessionDecision { valid: 1, next_state: 1, fenced: 0 }
+        } else if ev == 2 {
+            if native_conflict == 0 {
+                SessionDecision { valid: 1, next_state: 0, fenced: 0 }
+            } else {
+                SessionDecision { valid: 0, next_state: 1, fenced: 0 }
+            }
+        } else {
+            SessionDecision { valid: 0, next_state: 2, fenced: 0 }
+        }
+    }
+}
+
+#[total]
+pub fn turn_step(cur: u64, ev: u64, committed: u64, pending_approvals: u64) -> TurnDecision
+    ensures { result.valid ≤ 1 }
+    ensures { result.next_state ≤ 6 }
+    ensures { result.next_committed ≤ 1 }
+    ensures { result.replay_allowed ≡ 0 }
+    ensures { result.fail_approvals ≤ 1 }
+    ensures { committed ≡ 1 → result.next_committed ≡ 1 }
+    ensures { (3 ≤ cur) × (cur ≤ 6) × (ev ≤ 7) × (committed ≤ 1) × (pending_approvals ≤ 1) → result.next_state ≡ cur }
+    ensures { (3 ≤ cur) × (cur ≤ 6) × (ev ≡ 3) × (committed ≤ 1) × (pending_approvals ≤ 1) → (result.valid ≡ 1) × (result.next_state ≡ cur) }
+    ensures { (cur ≤ 2) × (ev ≡ 6) → (result.next_state ≡ 6) × (result.fail_approvals ≡ 1) × (result.replay_allowed ≡ 0) }
+    ensures { (cur ≡ 1) × (ev ≡ 1) × (committed ≤ 1) × (pending_approvals ≡ 1) → result.next_state ≡ 1 }
+    ensures { (cur ≡ 2) × (ev ≡ 3) × (committed ≤ 1) × (pending_approvals ≤ 1) → (result.valid ≡ 1) × (result.next_state ≡ 2) }
+{
+    if (cur > 6) | (ev > 7) | (committed > 1) | (pending_approvals > 1) {
+        TurnDecision { valid: 0, next_state: 6, next_committed: 1, replay_allowed: 0, fail_approvals: 1 }
+    } else if cur >= 3 {
+        if ev == 3 {
+            TurnDecision { valid: 1, next_state: cur, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+        } else {
+            TurnDecision { valid: 0, next_state: cur, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+        }
+    } else if ev == 6 {
+        TurnDecision { valid: 1, next_state: 6, next_committed: committed, replay_allowed: 0, fail_approvals: 1 }
+    } else if ev == 5 {
+        TurnDecision { valid: 1, next_state: 4, next_committed: committed, replay_allowed: 0, fail_approvals: 1 }
+    } else if ev == 4 {
+        if cur == 2 {
+            TurnDecision { valid: 1, next_state: 3, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+        } else {
+            TurnDecision { valid: 1, next_state: 3, next_committed: committed, replay_allowed: 0, fail_approvals: 1 }
+        }
+    } else if ev == 3 {
+        if cur == 2 {
+            TurnDecision { valid: 1, next_state: 2, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+        } else {
+            TurnDecision { valid: 1, next_state: 2, next_committed: committed, replay_allowed: 0, fail_approvals: 1 }
+        }
+    } else if ev == 2 {
+        TurnDecision { valid: 1, next_state: cur, next_committed: 1, replay_allowed: 0, fail_approvals: 0 }
+    } else if ev == 0 {
+        if cur == 2 {
+            TurnDecision { valid: 0, next_state: 2, next_committed: committed, replay_allowed: 0, fail_approvals: 1 }
+        } else {
+            TurnDecision { valid: 1, next_state: 1, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+        }
+    } else if ev == 1 {
+        if cur == 1 {
+            if pending_approvals == 1 {
+                TurnDecision { valid: 1, next_state: 1, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+            } else {
+                TurnDecision { valid: 1, next_state: 0, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+            }
+        } else {
+            TurnDecision { valid: 0, next_state: cur, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+        }
+    } else {
+        if cur == 2 {
+            TurnDecision { valid: 1, next_state: 5, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+        } else {
+            TurnDecision { valid: 0, next_state: cur, next_committed: committed, replay_allowed: 0, fail_approvals: 0 }
+        }
+    }
+}
+
+#[total]
+pub fn turn_dedup(exists: u64, digest_match: u64) -> u64
+    ensures { result ≤ 2 }
+    ensures { (exists ≡ 0) × (digest_match ≤ 1) → result ≡ 0 }
+    ensures { (exists ≡ 1) × (digest_match ≡ 1) → result ≡ 1 }
+    ensures { (exists ≡ 1) × (digest_match ≡ 0) → result ≡ 2 }
+    ensures { 1 < exists → result ≡ 2 }
+    ensures { 1 < digest_match → result ≡ 2 }
+{
+    if (exists > 1) | (digest_match > 1) {
+        2
+    } else if exists == 0 {
+        0
+    } else if digest_match == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+#[total]
+pub fn account_admit(
+    mode: u64,
+    auth_state: u64,
+    quarantined: u64,
+    gen_match: u64,
+    path_overlap: u64,
+    native_slot_taken: u64,
+) -> AccountDecision
+    ensures { result.allowed ≤ 1 }
+    ensures { result.reason ≤ 6 }
+    ensures { result.allowed ≡ 1 → result.reason ≡ 0 }
+    ensures { result.allowed ≡ 0 → 1 ≤ result.reason }
+    ensures { quarantined ≡ 1 → result.allowed ≡ 0 }
+    ensures { gen_match ≡ 0 → result.allowed ≡ 0 }
+    ensures { auth_state ≡ 0 → result.allowed ≡ 0 }
+    ensures { 2 ≤ auth_state → result.allowed ≡ 0 }
+    ensures { path_overlap ≡ 1 → result.allowed ≡ 0 }
+    ensures { (mode ≡ 1) × (native_slot_taken ≡ 1) → result.allowed ≡ 0 }
+    ensures { (mode ≤ 1) × (auth_state ≡ 1) × (quarantined ≡ 0) × (gen_match ≡ 1) × (path_overlap ≡ 0) × (native_slot_taken ≤ 1) × ((mode ≡ 0) ⊎ (native_slot_taken ≡ 0)) → (result.allowed ≡ 1) × (result.reason ≡ 0) }
+{
+    if (mode > 1) | (auth_state > 4) | (quarantined > 1) | (gen_match > 1) | (path_overlap > 1) | (native_slot_taken > 1) {
+        AccountDecision { allowed: 0, reason: 1 }
+    } else if quarantined == 1 {
+        AccountDecision { allowed: 0, reason: 2 }
+    } else if gen_match == 0 {
+        AccountDecision { allowed: 0, reason: 3 }
+    } else if auth_state != 1 {
+        AccountDecision { allowed: 0, reason: 4 }
+    } else if path_overlap == 1 {
+        AccountDecision { allowed: 0, reason: 5 }
+    } else if (mode == 1) & (native_slot_taken == 1) {
+        AccountDecision { allowed: 0, reason: 6 }
+    } else {
+        AccountDecision { allowed: 1, reason: 0 }
+    }
+}
+
+#[unconfined]
+fn main() {
+    loop {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).unwrap() == 0 { break; }
+        let mut fields = line.split_whitespace();
+        let tag = match fields.next() {
+            Some(t) => t,
+            None => continue,
+        };
+        if tag == "server" {
+            let cur: u64 = fields.next().unwrap().parse().unwrap();
+            let ev: u64 = fields.next().unwrap().parse().unwrap();
+            let attempts: u64 = fields.next().unwrap().parse().unwrap();
+            let max_attempts: u64 = fields.next().unwrap().parse().unwrap();
+            let d = server_step(cur, ev, attempts, max_attempts);
+            println!("server {} {} {} {} {}", d.valid, d.next_state, d.detach, d.replay, d.attempt_op);
+        } else if tag == "session" {
+            let cur: u64 = fields.next().unwrap().parse().unwrap();
+            let ev: u64 = fields.next().unwrap().parse().unwrap();
+            let gen_match: u64 = fields.next().unwrap().parse().unwrap();
+            let native_conflict: u64 = fields.next().unwrap().parse().unwrap();
+            let quarantined: u64 = fields.next().unwrap().parse().unwrap();
+            let d = session_step(cur, ev, gen_match, native_conflict, quarantined);
+            println!("session {} {} {}", d.valid, d.next_state, d.fenced);
+        } else if tag == "turn" {
+            let cur: u64 = fields.next().unwrap().parse().unwrap();
+            let ev: u64 = fields.next().unwrap().parse().unwrap();
+            let committed: u64 = fields.next().unwrap().parse().unwrap();
+            let pending_approvals: u64 = fields.next().unwrap().parse().unwrap();
+            let d = turn_step(cur, ev, committed, pending_approvals);
+            println!("turn {} {} {} {} {}", d.valid, d.next_state, d.next_committed, d.replay_allowed, d.fail_approvals);
+        } else if tag == "dedup" {
+            let exists: u64 = fields.next().unwrap().parse().unwrap();
+            let digest_match: u64 = fields.next().unwrap().parse().unwrap();
+            let r = turn_dedup(exists, digest_match);
+            println!("dedup {}", r);
+        } else if tag == "account" {
+            let mode: u64 = fields.next().unwrap().parse().unwrap();
+            let auth_state: u64 = fields.next().unwrap().parse().unwrap();
+            let quarantined: u64 = fields.next().unwrap().parse().unwrap();
+            let gen_match: u64 = fields.next().unwrap().parse().unwrap();
+            let path_overlap: u64 = fields.next().unwrap().parse().unwrap();
+            let native_slot_taken: u64 = fields.next().unwrap().parse().unwrap();
+            let d = account_admit(mode, auth_state, quarantined, gen_match, path_overlap, native_slot_taken);
+            println!("account {} {}", d.allowed, d.reason);
+        } else {
+            println!("err");
+        }
+    }
+}

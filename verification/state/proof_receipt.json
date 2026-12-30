@@ -1,0 +1,69 @@
+{
+  "cases": 1401,
+  "counts": {
+    "account": 164,
+    "dedup": 9,
+    "server": 804,
+    "session": 196,
+    "turn": 228
+  },
+  "inputs": {
+    "BUILD.bazel": "7d0ed82bfae02e31aca8b48f87711cd60e52d962566aeb9dd366ba23f5322313",
+    "oracle.py": "2321d544041d516cfd8d16282f87de7fc82fc6af90975787f07525f2ee37c904",
+    "proofs/Lib.antt": "b510b8cf4edabe0bf22d3006b57470800382f56961590e5572493810c38efc7d",
+    "prove.py": "13fbf372368d84bae2d1ff61f12a689a3fdd012f0dd1a89226b5629d8f0eff79",
+    "src/main.rt": "53fa4cfb9800d840233620a6282d3fd7ac38fa6f797e6b7ed8675126d614647c"
+  },
+  "negative_controls": [
+    {
+      "clause": "cur \u2261 4 \u2192 result.next_state \u2261 4",
+      "function": "server_step",
+      "name": "server_resurrect_stopped",
+      "rejected": true
+    },
+    {
+      "clause": "result.replay \u2261 0",
+      "function": "server_step",
+      "name": "server_crash_replay",
+      "rejected": true
+    },
+    {
+      "clause": "(max_attempts \u2264 attempts)",
+      "function": "server_step",
+      "name": "server_backoff_bypass",
+      "rejected": true
+    },
+    {
+      "clause": "gen_match \u2261 0 \u2192 result.next_state \u2261 3",
+      "function": "session_step",
+      "name": "session_stale_gen_resume",
+      "rejected": true
+    },
+    {
+      "clause": "result.next_state \u2261 cur",
+      "function": "turn_step",
+      "name": "turn_terminal_overwrite",
+      "rejected": true
+    },
+    {
+      "clause": "committed \u2261 1 \u2192 result.next_committed \u2261 1",
+      "function": "turn_step",
+      "name": "turn_commit_rollback",
+      "rejected": true
+    },
+    {
+      "clause": "(mode \u2261 1) \u00d7 (native_slot_taken \u2261 1) \u2192 result.allowed \u2261 0",
+      "function": "account_admit",
+      "name": "account_native_slot_bypass",
+      "rejected": true
+    }
+  ],
+  "oracle_passed": true,
+  "postconditions": 47,
+  "proof_escapes": 0,
+  "prover_available": true,
+  "rattle_sha": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "result": "PROVED",
+  "total_functions": 5,
+  "vectors_sha256": "02b871099bfd8f2cded2b4d25526ea01be89ab6be41fd3fdf55dfa8ad39e3cc4"
+}
