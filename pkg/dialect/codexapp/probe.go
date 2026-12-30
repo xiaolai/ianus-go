@@ -211,14 +211,15 @@ func (s *accountFrameScrubber) scrub(dir rpc.Direction, raw json.RawMessage) jso
 			changed = true
 		}
 	default:
-		// Guard against ServerToClient OnFrame winning the race against ClientToServer OnFrame.
+		// Guard against ServerToClient OnFrame winning the race against ClientToServer OnFrame
+		// or late unmatched account/read responses arriving after correlation eviction.
 		if resMap, ok := env["result"].(map[string]any); ok {
-			if acct, ok := resMap["account"].(map[string]any); ok && redactEmailFields(acct) {
+			if redactEmailFields(resMap) {
 				changed = true
 			}
-			if redactTopLevelEmail(resMap) {
-				changed = true
-			}
+		}
+		if errObj, ok := env["error"]; ok && redactEmailFields(errObj) {
+			changed = true
 		}
 	}
 	if !changed {
@@ -242,18 +243,8 @@ func canonicalFrameID(id json.RawMessage) string {
 	return string(trimmed)
 }
 
-func redactTopLevelEmail(m map[string]any) bool {
-	changed := false
-	for k, v := range m {
-		if !strings.EqualFold(k, "email") {
-			continue
-		}
-		if s, ok := v.(string); ok && s != "" && s != activity.RedactedPlaceholder {
-			m[k] = activity.RedactedPlaceholder
-			changed = true
-		}
-	}
-	return changed
+func scrubDiagnosticAccountFrame(raw json.RawMessage) json.RawMessage {
+	return dialect.ScrubEmailFields(raw)
 }
 
 func redactEmailFields(v any) bool {

@@ -19,6 +19,12 @@ type deferredCompletion struct {
 	raw    json.RawMessage
 }
 
+func (c *Client) removeTurnResult(threadID string, pt *pendingTurn) (dialect.TurnResult, bool) {
+	c.removeTurn(threadID, pt)
+	res, ok := <-pt.ch
+	return res, ok
+}
+
 func (c *Client) removeTurn(threadID string, pt *pendingTurn) {
 	var cancel context.CancelFunc
 	c.mu.Lock()

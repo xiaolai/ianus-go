@@ -262,7 +262,7 @@ func (c *Client) handleControlRequest(task controlTask) {
 			NativeRequestID string `json:"native_request_id"`
 			Behavior        string `json:"behavior"`
 		}{NativeRequestID: task.requestID, Behavior: "allow"}, nil)
-		_ = c.writeJSON(sid, tid, outboundControlResponse{
+		_ = c.writeJSON(c.ctx, sid, tid, outboundControlResponse{
 			Type: "control_response",
 			Response: outboundControlResponseBody{
 				Subtype:   "success",
@@ -272,7 +272,7 @@ func (c *Client) handleControlRequest(task controlTask) {
 					"updatedInput": input,
 				},
 			},
-		})
+		}, nil)
 	case dialect.ApprovalDeny, dialect.ApprovalCancel:
 		reason := dec.Reason
 		if reason == "" {
@@ -290,7 +290,7 @@ func (c *Client) writePermissionDeny(sid, tid, reqID, reason string) {
 		Behavior        string `json:"behavior"`
 		Message         string `json:"message"`
 	}{NativeRequestID: reqID, Behavior: "deny", Message: reason}, nil)
-	_ = c.writeJSON(sid, tid, outboundControlResponse{
+	_ = c.writeJSON(c.ctx, sid, tid, outboundControlResponse{
 		Type: "control_response",
 		Response: outboundControlResponseBody{
 			Subtype:   "success",
@@ -300,17 +300,17 @@ func (c *Client) writePermissionDeny(sid, tid, reqID, reason string) {
 				"message":  reason,
 			},
 		},
-	})
+	}, nil)
 }
 
 func (c *Client) writeControlError(reqID, msg string) {
 	sid, tid := c.sessionAndTurn()
-	_ = c.writeJSON(sid, tid, outboundControlResponse{
+	_ = c.writeJSON(c.ctx, sid, tid, outboundControlResponse{
 		Type: "control_response",
 		Response: outboundControlResponseBody{
 			Subtype:   "error",
 			RequestID: reqID,
 			Error:     msg,
 		},
-	})
+	}, nil)
 }

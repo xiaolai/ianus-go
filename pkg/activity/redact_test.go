@@ -317,3 +317,96 @@ func TestPlaintextSecretStartingWithBracketOrBraceRedacted(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactAuthHeaderBeforeJSONDelimsAndCookieAndXAPIKey(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+		leaks []string
+	}{
+		{
+			name:  "json_delim_with_bearer",
+			input: `{"url":"/?a=1\u0026b=2","Authorization":"Bearer opaque-demo"}`,
+			leaks: []string{"opaque-demo"},
+		},
+		{
+			name:  "cookie_header_multiple_pairs",
+			input: "Cookie: theme=dark; sid=opaque-demo",
+			want:  "Cookie: [REDACTED]",
+			leaks: []string{"theme=dark", "opaque-demo"},
+		},
+		{
+			name:  "set_cookie_header",
+			input: "Set-Cookie: sid=opaque-demo; Path=/; HttpOnly",
+			want:  "Set-Cookie: [REDACTED]",
+			leaks: []string{"opaque-demo", "HttpOnly"},
+		},
+		{
+			name:  "cookie_with_comma_and_semicolon",
+			input: "Cookie: prefs=a,b; sid=opaque-demo",
+			want:  "Cookie: [REDACTED]",
+			leaks: []string{"prefs=a,b", "opaque-demo"},
+		},
+		{
+			name:  "cookie_placeholder_plus_tail",
+			input: "Cookie: [REDACTED]; sid=opaque-demo",
+			want:  "Cookie: [REDACTED]",
+			leaks: []string{"opaque-demo"},
+		},
+		{
+			name:  "cookie_in_json_text",
+			input: `{"Cookie":"theme=dark; sid=opaque-demo","ok":true}`,
+			want:  `{"Cookie":"[REDACTED]","ok":true}`,
+			leaks: []string{"theme=dark", "opaque-demo"},
+		},
+		{
+			name:  "cookie_crlf_line",
+			input: "Cookie: theme=dark; sid=opaque-demo\r\nX-Other: 1",
+			leaks: []string{"theme=dark", "opaque-demo"},
+		},
+		{
+			name:  "x_api_key_hyphenated",
+			input: "X-API-Key: opaque-demo",
+			want:  "X-API-Key: [REDACTED]",
+			leaks: []string{"opaque-demo"},
+		},
+		{
+			name:  "x_api_key_underscored",
+			input: "x_api_key=opaque-demo",
+			want:  "x_api_key=[REDACTED]",
+			leaks: []string{"opaque-demo"},
+		},
+		{
+			name:  "x_api_key_in_json_delim_url",
+			input: `{"url":"/?a=1\u0026x-api-key=opaque-demo\u0026b=2"}`,
+			leaks: []string{"opaque-demo"},
+		},
+		{
+			name:  "api_key_hyphenated",
+			input: "api-key: opaque-demo",
+			want:  "api-key: [REDACTED]",
+			leaks: []string{"opaque-demo"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := activity.RedactText(tc.input)
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Fatalf("RedactText(%q) leaked %q in %q", tc.input, leak, got)
+				}
+			}
+			if !strings.Contains(got, activity.RedactedPlaceholder) {
+				t.Fatalf("RedactText(%q) missing placeholder: %q", tc.input, got)
+			}
+			if tc.want != "" && got != tc.want {
+				t.Fatalf("RedactText(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			if twice := activity.RedactText(got); twice != got {
+				t.Fatalf("RedactText not idempotent:\n once: %q\ntwice: %q", got, twice)
+			}
+		})
+	}
+}

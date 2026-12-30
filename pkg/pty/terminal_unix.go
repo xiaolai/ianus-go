@@ -3,6 +3,7 @@
 package pty
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,12 +32,15 @@ type Terminal struct {
 	cmd       *exec.Cmd
 	pid       int
 	ptmx      *os.File
+	readWakeR *os.File
+	readWakeW *os.File
 	stopAfter func() bool
 	done      chan struct{}
 	cancelled atomic.Bool
 
 	waitOnce  sync.Once
 	closeOnce sync.Once
+	wakeOnce  sync.Once
 
 	mu       sync.Mutex
 	closed   bool
@@ -55,6 +59,11 @@ func Open(ctx context.Context, opts Options) (*Terminal, error) {
 		return nil, err
 	}
 
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("pty: create io wake pipe: %w", err)
+	}
+
 	// #nosec G204 -- caller explicitly selects the binary for opt-in interactive PTY login.
 	cmd := exec.Command(opts.Binary, opts.Args...)
 	cmd.Dir = opts.Dir
@@ -63,14 +72,26 @@ func Open(ctx context.Context, opts Options) (*Terminal, error) {
 	ws := buildWinsize(opts.Rows, opts.Cols)
 	ptmx, err := creackpty.StartWithSize(cmd, ws)
 	if err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
 		return nil, fmt.Errorf("pty: start %q: %w", opts.Binary, err)
+	}
+	if err := setNonblock(ptmx); err != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = ptmx.Close()
+		_ = wakeR.Close()
+		_ = wakeW.Close()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("pty: set nonblock: %w", err)
 	}
 
 	t := &Terminal{
-		cmd:  cmd,
-		pid:  cmd.Process.Pid,
-		ptmx: ptmx,
-		done: make(chan struct{}),
+		cmd:       cmd,
+		pid:       cmd.Process.Pid,
+		ptmx:      ptmx,
+		readWakeR: wakeR,
+		readWakeW: wakeW,
+		done:      make(chan struct{}),
 	}
 	t.stopAfter = context.AfterFunc(ctx, func() {
 		t.cancelled.Store(true)
@@ -79,19 +100,23 @@ func Open(ctx context.Context, opts Options) (*Terminal, error) {
 	return t, nil
 }
 
-// Read reads raw terminal bytes from the PTY master, normalizing Linux EIO on
-// slave close to io.EOF.
+// Read reads raw terminal bytes from the PTY master using nonblocking poll
+// with an internal wake pipe so Close unblocks stalled readers immediately.
+// Linux EIO on slave close is normalized to io.EOF.
 func (t *Terminal) Read(p []byte) (int, error) {
-	n, err := t.ptmx.Read(p)
-	if errors.Is(err, syscall.EIO) {
-		return n, io.EOF
+	if len(p) == 0 {
+		return 0, nil
 	}
-	return n, err
+	return t.readInterruptible(p)
 }
 
-// Write sends raw input bytes to the PTY master.
+// Write sends raw input bytes to the PTY master, handling nonblocking EAGAIN
+// and unblocking immediately on Close.
 func (t *Terminal) Write(p []byte) (int, error) {
-	return t.ptmx.Write(p)
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return t.writeInterruptible(p, t.readWakeR)
 }
 
 // Resize updates the pseudo-terminal window dimensions.
@@ -146,8 +171,9 @@ func (t *Terminal) Wait() (int, error) {
 	return t.exitCode, t.waitErr
 }
 
-// Close closes the PTY master file descriptor, kills the child process group
-// if still running, and reaps the child process. Safe to call repeatedly.
+// Close interrupts active PTY I/O, kills the child process group even if the
+// leader was already reaped, closes the master descriptor, and waits for exit.
+// Safe to call repeatedly.
 func (t *Terminal) Close() error {
 	var closeErr error
 	t.closeOnce.Do(func() {
@@ -158,30 +184,60 @@ func (t *Terminal) Close() error {
 		t.closed = true
 		t.mu.Unlock()
 
-		closeErr = t.ptmx.Close()
+		t.wakeOnce.Do(func() {
+			if t.readWakeW != nil {
+				_ = t.readWakeW.Close()
+			}
+		})
 		t.terminate()
+		closeErr = t.ptmx.Close()
+		if t.readWakeR != nil {
+			_ = t.readWakeR.Close()
+		}
 		_, _ = t.Wait()
 	})
 	<-t.done
 	return closeErr
 }
 
+func (t *Terminal) isClosed() bool {
+	t.mu.Lock()
+	closed := t.closed
+	t.mu.Unlock()
+	return closed
+}
+
 func (t *Terminal) terminate() {
 	t.mu.Lock()
-	reaped := t.reaped
 	pid := t.pid
 	t.mu.Unlock()
-	if reaped || pid <= 0 {
+	if pid <= 0 {
 		return
 	}
 	// creack/pty launches the child with Setsid: true, making pid the process-group leader.
+	// Signal -pid even after the leader is reaped so descendants holding the slave open cannot hang outDone.
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
+}
+
+func validateStdinReader(src io.Reader) error {
+	if src == nil {
+		return nil
+	}
+	switch src.(type) {
+	case *os.File, *strings.Reader, *bytes.Reader, *bytes.Buffer:
+		return nil
+	default:
+		return fmt.Errorf("%w: %T", ErrUnsupportedStdin, src)
+	}
 }
 
 // Run executes opts.Binary inside a PTY side-channel, streaming output to
 // opts.Stdout (or io.Discard when nil), honoring ctx cancellation, draining
 // trailing PTY output, and tearing down cleanly.
 func Run(ctx context.Context, opts Options) (int, error) {
+	if err := validateStdinReader(opts.Stdin); err != nil {
+		return -1, err
+	}
 	term, err := Open(ctx, opts)
 	if err != nil {
 		return -1, err
@@ -200,19 +256,33 @@ func Run(ctx context.Context, opts Options) (int, error) {
 			}
 		})
 	}
-	if srcFile, ok := opts.Stdin.(*os.File); ok && srcFile != nil {
+	if opts.Stdin != nil {
 		var pErr error
 		wakeR, wakeW, pErr = os.Pipe()
 		if pErr != nil {
 			_ = term.Close()
 			return -1, fmt.Errorf("pty: create stdin wake pipe: %w", pErr)
 		}
-		stdinWG.Add(1)
-		go func() {
-			defer stdinWG.Done()
-			defer func() { _ = wakeR.Close() }()
-			copyStdinFile(ctx, term, srcFile, wakeR)
-		}()
+		if srcFile, ok := opts.Stdin.(*os.File); ok {
+			if srcFile == nil {
+				_ = wakeR.Close()
+				stopStdin()
+			} else {
+				stdinWG.Add(1)
+				go func() {
+					defer stdinWG.Done()
+					defer func() { _ = wakeR.Close() }()
+					copyStdinFile(ctx, term, srcFile, wakeR)
+				}()
+			}
+		} else {
+			stdinWG.Add(1)
+			go func() {
+				defer stdinWG.Done()
+				defer func() { _ = wakeR.Close() }()
+				copyStdinReader(ctx, term, opts.Stdin, wakeR)
+			}()
+		}
 	}
 
 	stdout := opts.Stdout
@@ -224,12 +294,6 @@ func Run(ctx context.Context, opts Options) (int, error) {
 		defer close(outDone)
 		_, _ = io.Copy(stdout, term)
 	}()
-
-	if opts.Stdin != nil {
-		if _, isFile := opts.Stdin.(*os.File); !isFile {
-			go copyStdinReader(ctx, term, opts.Stdin)
-		}
-	}
 
 	code, waitErr := term.Wait()
 	stopStdin()
