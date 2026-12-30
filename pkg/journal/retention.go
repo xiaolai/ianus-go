@@ -2,6 +2,7 @@ package journal
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"strings"
@@ -35,7 +36,7 @@ func (s *Store) PruneActivities(ctx context.Context, opts PruneOptions) (PruneRe
 	}
 
 	var res PruneResult
-	err := s.WithTx(ctx, func(tx *Tx) error {
+	fn := func(tx *Tx) error {
 		candSQL, candArgs := buildPruneCandidateClause(opts, tx.now)
 		protSQL, protArgs := buildPruneProtectedClause(opts.KeepMinRows)
 
@@ -100,11 +101,35 @@ func (s *Store) PruneActivities(ctx context.Context, opts PruneOptions) (PruneRe
 			res.FirstRemainingSeq = uint64(minSeq)
 		}
 		return nil
-	})
+	}
+	var err error
+	if opts.DryRun {
+		err = s.withDryRunReadTx(ctx, fn)
+	} else {
+		err = s.WithTx(ctx, fn)
+	}
 	if err != nil {
 		return PruneResult{}, err
 	}
 	return res, nil
+}
+
+func (s *Store) withDryRunReadTx(ctx context.Context, fn func(tx *Tx) error) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	sqlTx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("journal: begin read-only tx: %w", err)
+	}
+	defer func() {
+		_ = sqlTx.Rollback()
+	}()
+	return fn(&Tx{
+		tx:    sqlTx,
+		store: s,
+		now:   s.nowNanos(),
+	})
 }
 
 func buildPruneCandidateClause(opts PruneOptions, nowNanos int64) (string, []any) {

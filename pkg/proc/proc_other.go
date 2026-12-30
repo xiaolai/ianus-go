@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package proc
 
@@ -9,6 +9,12 @@ import (
 )
 
 func configureProcGroup(_ *exec.Cmd) {}
+
+func startAndAttach(cmd *exec.Cmd) error {
+	return cmd.Start()
+}
+
+func releaseProcessJob(_ int) {}
 
 func signalGroup(_ int, _ syscall.Signal) error {
 	return ErrPlatformUnsupported

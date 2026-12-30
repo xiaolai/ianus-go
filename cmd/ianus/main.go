@@ -57,6 +57,10 @@ func runCLI(args []string, stdout, stderr io.Writer) error {
 		return cmdProbe(ctx, rest, stdout, stderr)
 	case "sync":
 		return cmdSync(ctx, rest, stdout, stderr)
+	case "daemon":
+		return cmdDaemon(ctx, rest, stdout, stderr)
+	case "journal":
+		return cmdJournal(ctx, rest, stdout, stderr)
 	case "version", "--version", "-v":
 		_, _ = fmt.Fprintf(stdout, "ianus %s\n", runtime.Version)
 		return nil

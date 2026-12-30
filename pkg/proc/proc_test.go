@@ -1,3 +1,5 @@
+//go:build unix
+
 package proc_test
 
 import (
@@ -9,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,44 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/goleak"
-
 	"github.com/xiaolai/ianus-go/internal/testserver"
 	"github.com/xiaolai/ianus-go/internal/testutil"
 	"github.com/xiaolai/ianus-go/pkg/proc"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
-
-func TestMain(m *testing.M) {
-	if testserver.MaybeRunHelper() {
-		return
-	}
-	goleak.VerifyTestMain(m)
-}
-
-func testKey(scope string) proc.ServerKey {
-	return proc.ServerKey{
-		Dialect:        "acp-v1",
-		Provider:       "agy",
-		AccountID:      "acct-test",
-		IsolationScope: scope,
-	}
-}
-
-func testServerSpec(t *testing.T, env testutil.Env, scenario testserver.Scenario) proc.LaunchSpec {
-	t.Helper()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("resolve executable: %v", err)
-	}
-	return proc.LaunchSpec{
-		Binary: exe,
-		Env: env.ChildEnv(
-			testserver.EnvMode+"=1",
-			testserver.EnvScenario+"="+string(scenario),
-		),
-	}
-}
 
 func TestPoolWarmReuseAcrossTurns(t *testing.T) {
 	env := testutil.HermeticEnv(t)
@@ -183,9 +151,6 @@ func TestPoolConcurrentAcquireDeduplicatesSpawn(t *testing.T) {
 }
 
 func TestPoolScrubbedEnvNeverInheritsParent(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell test requires unix")
-	}
 	t.Setenv("IANUS_PARENT_CANARY", "super-secret-parent-value")
 	env := testutil.HermeticEnv(t)
 	pool := proc.NewPool(proc.PoolConfig{KillGrace: 200 * time.Millisecond})
@@ -242,9 +207,6 @@ func TestPoolStopKillsIgnoreSIGTERMTestserver(t *testing.T) {
 }
 
 func TestPoolStopKillsSIGTERMResistantGrandchildTree(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX process-group test requires unix")
-	}
 	cases := []struct {
 		name           string
 		parentTrapTerm bool

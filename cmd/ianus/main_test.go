@@ -111,6 +111,10 @@ func TestRunCLIHelpExitsZero(t *testing.T) {
 		{"account", "logout", "--help"},
 		{"account", "quarantine", "--help"},
 		{"probe", "--help"},
+		{"sync", "--help"},
+		{"daemon", "--help"},
+		{"journal", "--help"},
+		{"journal", "prune", "--help"},
 	} {
 		var stdout, stderr bytes.Buffer
 		if err := runCLI(args, &stdout, &stderr); err != nil {
@@ -131,7 +135,7 @@ func TestRunCLIVersion(t *testing.T) {
 		if err := runCLI(args, &stdout, &stderr); err != nil {
 			t.Fatalf("runCLI(%v) returned err=%v stderr=%q", args, err, stderr.String())
 		}
-		want := "ianus " + runtime.Version + "\n"
+		want := "ianus 1.0.0\n"
 		if stdout.String() != want {
 			t.Fatalf("runCLI(%v) stdout=%q want=%q", args, stdout.String(), want)
 		}
@@ -210,11 +214,11 @@ func TestRunCLIRunSummaryAndErrors(t *testing.T) {
 		t.Fatalf("expected state=completed and summary in stdout, got %q", out)
 	}
 
-	// cancel must fail closed with explicit unsupported error.
+	// cancel must fail closed with an actionable daemon socket error when no daemon runs.
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI([]string{"cancel", "--home", home, "--turn", "t-1"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "unsupported") {
-		t.Fatalf("expected unsupported error from cancel, got %v", err)
+	if err := runCLI([]string{"cancel", "--home", home, "--turn", "t-1"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "cannot connect to daemon socket") {
+		t.Fatalf("expected daemon socket error from cancel, got %v", err)
 	}
 
 	// Invalid inputs fail cleanly.

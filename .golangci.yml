@@ -211,6 +211,26 @@ linters:
               desc: "ipc/ must not depend on dialect/"
             - pkg: "github.com/xiaolai/ianus-go/pkg/runtime"
               desc: "ipc/ must not depend on runtime/"
+        pty-isolation:
+          files:
+            - "**/pkg/pty/*.go"
+            - "**/pkg/pty/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "database/sql"
+              desc: "pty/ must remain storage-free"
+            - pkg: "net/http"
+              desc: "pty/ must not perform HTTP I/O"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/journal"
+              desc: "pty/ must not depend on journal/"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/dialect"
+              desc: "pty/ must not depend on dialect/"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/rpc"
+              desc: "pty/ must not mix terminal bytes with JSON-RPC streams"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/activity"
+              desc: "pty/ must not mix ANSI bytes into structured Activity streams"
+            - pkg: "github.com/xiaolai/ianus-go/pkg/runtime"
+              desc: "pty/ must not depend on runtime/"
   exclusions:
     paths:
       - tests/consumer
