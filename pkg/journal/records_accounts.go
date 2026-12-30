@@ -219,6 +219,13 @@ func (s *Store) LogoutAccountAtomic(ctx context.Context, accountID string, expec
 		if err != nil {
 			return fmt.Errorf("journal: fence sessions on logout: %w", err)
 		}
+		if _, err := tx.tx.ExecContext(
+			ctx,
+			`DELETE FROM account_probes WHERE account_id = ?`,
+			accountID,
+		); err != nil {
+			return fmt.Errorf("journal: delete account_probes on logout: %w", err)
+		}
 		n, _ := res.RowsAffected()
 		fenced = int(n)
 		cur.Generation = nextGen
@@ -261,6 +268,13 @@ func (s *Store) QuarantineAccountAtomic(ctx context.Context, accountID string, e
 		)
 		if err != nil {
 			return fmt.Errorf("journal: fence sessions on quarantine: %w", err)
+		}
+		if _, err := tx.tx.ExecContext(
+			ctx,
+			`DELETE FROM account_probes WHERE account_id = ?`,
+			accountID,
+		); err != nil {
+			return fmt.Errorf("journal: delete account_probes on quarantine: %w", err)
 		}
 		n, _ := res.RowsAffected()
 		fenced = int(n)

@@ -70,6 +70,7 @@ func TestOpenSchemaPermissionsAndReopen(t *testing.T) {
 	wantTables := []string{
 		"schema_migrations", "accounts", "servers", "sessions",
 		"turns", "leases", "activities", "import_checkpoints",
+		"account_probes",
 	}
 	for _, tbl := range wantTables {
 		var name string
