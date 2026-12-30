@@ -67,13 +67,30 @@ func (p *Prober) probeClaude(ctx context.Context, req ProbeRequest) Observation 
 	if req.UsePlugin {
 		if pl, ok := p.Plugin(account.ProviderClaude); ok {
 			plObs, plErr := p.invokePlugin(ctx, pl, req)
-			obs = mergeClaudePlugin(obs, plObs, plErr, p.sanitize)
+			obs = mergeClaudePlugin(obs, plObs, plErr, req.Account.IdentityDigest, p.sanitize)
 		}
 	}
 	return obs
 }
 
-func mergeClaudePlugin(cliObs, plObs Observation, plErr error, sanitize func(string) string) Observation {
+func mergeClaudePlugin(cliObs, plObs Observation, plErr error, expectedDigest string, sanitize func(string) string) Observation {
+	var pluginDigest string
+	if plObs.AccountStatus != nil {
+		pluginDigest = plObs.AccountStatus.IdentityDigest
+	}
+	var cliDigest string
+	if cliObs.AccountStatus != nil {
+		cliDigest = cliObs.AccountStatus.IdentityDigest
+	}
+	if pluginDigest != "" && ((expectedDigest != "" && pluginDigest != expectedDigest) || (cliDigest != "" && pluginDigest != cliDigest)) {
+		mismatch := cliObs
+		mismatch.Availability = AvailabilityError
+		mismatch.Error = sanitize("plugin identity digest mismatch")
+		mismatch.Windows = []QuotaWindow{}
+		mismatch.Balance = nil
+		return mismatch
+	}
+
 	if plObs.AccountStatus != nil && plObs.AccountStatus.AuthState == state.AuthExpired {
 		if cliObs.AccountStatus == nil {
 			cliObs.AccountStatus = plObs.AccountStatus

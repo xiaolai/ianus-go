@@ -23,7 +23,7 @@ func isGroupAlive(pgid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-func terminateGroup(pgid int, grace time.Duration, stopCh <-chan struct{}) {
+func terminateGroup(pgid int, grace time.Duration, _ <-chan struct{}) {
 	if pgid <= 0 {
 		return
 	}
@@ -32,22 +32,25 @@ func terminateGroup(pgid int, grace time.Duration, stopCh <-chan struct{}) {
 		grace = DefaultKillGracePeriod
 	}
 	deadline := time.Now().Add(grace)
-	for time.Now().Before(deadline) {
+	// Poll group liveness independently of leader exit so descendants that ignore
+	// SIGTERM with redirected stdio still receive SIGKILL after grace.
+	for {
 		if !isGroupAlive(pgid) {
 			return
 		}
-		select {
-		case <-stopCh:
-			return
-		case <-time.After(groupPollInterval):
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
 		}
+		sleep := groupPollInterval
+		if rem < sleep {
+			sleep = rem
+		}
+		time.Sleep(sleep)
 	}
-	select {
-	case <-stopCh:
-		return
-	default:
+	if isGroupAlive(pgid) {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
-	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 }
 
 func killGroupHard(pgid int) {

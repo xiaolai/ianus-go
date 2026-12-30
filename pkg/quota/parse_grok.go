@@ -119,15 +119,20 @@ func sanitizePartialFailure(raw json.RawMessage) *string {
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) {
 		return nil
 	}
-	if s := StrictString(trimmed); s != nil {
+	if trimmed[0] == '"' {
+		s := StrictString(trimmed)
+		if s == nil {
+			return nil
+		}
 		sanitized := SanitizeError(*s)
+		if sanitized == "" {
+			return nil
+		}
 		return &sanitized
 	}
-	sanitized := SanitizeError(string(trimmed))
-	if sanitized == "" {
-		return nil
-	}
-	return &sanitized
+	// Never serialize raw JSON objects/arrays into Observation.Error.
+	summary := "grok usage partial failure"
+	return &summary
 }
 
 // ParseGrokWhoami parses `grok --no-auto-update whoami --format json`.

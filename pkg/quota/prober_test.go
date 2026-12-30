@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -95,6 +99,79 @@ func TestExecRunner_EnvScrubBoundsAndProcessGroupKill(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("timeout kill took too long: %v", time.Since(start))
+	}
+}
+
+func TestExecRunner_KillsSIGTERMStubbornGrandchildAfterLeaderExits(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var grandchildPID int
+	defer func() {
+		if grandchildPID > 0 {
+			_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
+		}
+	}()
+
+	type runOutcome struct {
+		err     error
+		elapsed time.Duration
+	}
+	done := make(chan runOutcome, 1)
+	start := time.Now()
+	go func() {
+		_, rErr := (ExecRunner{}).Run(ctx, RunSpec{
+			Binary: os.Args[0],
+			Args:   []string{"-test.run=TestQuotaHelperProcess"},
+			Env: []string{
+				"GO_WANT_QUOTA_HELPER=spawn_stubborn_grandchild",
+				"PID_FILE=" + pidFile,
+			},
+			KillGrace: 80 * time.Millisecond,
+		})
+		done <- runOutcome{err: rErr, elapsed: time.Since(start)}
+	}()
+
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		raw, err := os.ReadFile(pidFile) //nolint:gosec // G304: test temp pid file
+		if err == nil {
+			if p, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && p > 0 {
+				grandchildPID = p
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if grandchildPID <= 0 {
+		t.Fatal("timed out waiting for stubborn grandchild PID")
+	}
+
+	cancel()
+
+	var out runOutcome
+	select {
+	case out = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExecRunner.Run hung waiting on stubborn grandchild")
+	}
+	if !errors.Is(out.err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", out.err)
+	}
+
+	dead := false
+	reapDeadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(reapDeadline) {
+		if errors.Is(syscall.Kill(grandchildPID, 0), syscall.ESRCH) {
+			dead = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !dead {
+		t.Fatalf("stubborn grandchild PID %d survived group SIGKILL", grandchildPID)
 	}
 }
 
@@ -237,6 +314,20 @@ func TestGrok_AuthGuardPreventsSpawn(t *testing.T) {
 	if obs.AccountStatus == nil || obs.AccountStatus.IdentityDigest != account.IdentityDigest(account.ProviderGrok, "secret-user@example.com") {
 		t.Fatalf("unexpected identity digest: %+v", obs.AccountStatus)
 	}
+
+	// Structured partialFailure must emit safe summary without leaking raw JSON/userId into Observation.Error.
+	p.Runner = fakeRunner{fn: func(_ context.Context, spec RunSpec) (RunResult, error) {
+		if strings.Contains(strings.Join(spec.Args, " "), "usage --json") {
+			return RunResult{Stdout: []byte(`{"partialFailure":{"userId":"user-123","message":"usage unavailable"}}`)}, nil
+		}
+		return RunResult{ExitCode: 1}, nil
+	}}
+	obs = p.Probe(context.Background(), ProbeRequest{
+		Account: account.Account{AccountID: "g5", Provider: account.ProviderGrok, Mode: state.IsolationIsolated, ProfileDir: goodDir, Generation: 1},
+	})
+	if obs.Error != "grok usage partial failure" || strings.Contains(obs.Error, "user-123") {
+		t.Fatalf("grok obs.Error leaked structured partialFailure: %q", obs.Error)
+	}
 }
 
 func TestAgy_IsolatedHomeAndNoGeminiDir(t *testing.T) {
@@ -285,6 +376,15 @@ func TestAgy_IsolatedHomeAndNoGeminiDir(t *testing.T) {
 		if _, ok := envValue(gotEnv, bad); ok {
 			t.Fatalf("env key %s was not scrubbed: %v", bad, gotEnv)
 		}
+	}
+	if v, _ := envValue(gotEnv, "NO_BROWSER"); v != "1" {
+		t.Fatalf("NO_BROWSER missing in agy env: %v", gotEnv)
+	}
+	if v, _ := envValue(gotEnv, "GROK_NO_BROWSER"); v != "1" {
+		t.Fatalf("GROK_NO_BROWSER missing in agy env: %v", gotEnv)
+	}
+	if v, _ := envValue(gotEnv, "BROWSER"); v != "/usr/bin/true" {
+		t.Fatalf("BROWSER missing in agy env: %v", gotEnv)
 	}
 }
 
@@ -341,6 +441,79 @@ func TestClaude_OptInPluginEnrichment(t *testing.T) {
 	})
 	if obs.Source != SourcePluginHTTP || len(obs.Windows) != 1 || *obs.Windows[0].RemainingPct != 72 {
 		t.Fatalf("expected plugin enrichment, got %+v", obs)
+	}
+}
+
+func TestClaude_PluginIdentityMismatchFailsClosed(t *testing.T) {
+	digestA := account.IdentityDigest(account.ProviderClaude, "alice@example.com")
+	digestB := account.IdentityDigest(account.ProviderClaude, "bob@example.com")
+	rem := 88.0
+	used := 12.0
+	bal := 50.0
+
+	p := &Prober{
+		Runner: fakeRunner{fn: func(_ context.Context, _ RunSpec) (RunResult, error) {
+			return RunResult{ExitCode: 0, Stdout: []byte(`{"loggedIn":true,"email":"alice@example.com","authMethod":"claude.ai"}`)}, nil
+		}},
+	}
+	p.RegisterPlugin(account.ProviderClaude, stubPlugin{fn: func(_ context.Context, req ProbeRequest) (Observation, error) {
+		return Observation{
+			AccountID:    req.Account.AccountID,
+			Provider:     account.ProviderClaude,
+			Source:       SourcePluginHTTP,
+			Availability: AvailabilityObserved,
+			Windows:      []QuotaWindow{{ID: "5h", Label: "5-hour", RemainingPct: &rem, UsedPct: &used, Status: WindowAvailable}},
+			Balance:      &BalanceSnapshot{Credits: &bal},
+			AccountStatus: &AccountStatusSnapshot{
+				AuthState:      state.AuthLoggedIn,
+				IdentityDigest: digestB,
+			},
+		}, nil
+	}})
+
+	// Mismatch against req.Account.IdentityDigest and CLI-observed digest fails closed.
+	obs := p.Probe(context.Background(), ProbeRequest{
+		Account: account.Account{
+			AccountID:      "acct-a",
+			Provider:       account.ProviderClaude,
+			Mode:           state.IsolationNative,
+			Generation:     4,
+			IdentityDigest: digestA,
+		},
+		UsePlugin: true,
+	})
+	if obs.Availability != AvailabilityError || obs.Error != "plugin identity digest mismatch" {
+		t.Fatalf("mismatch obs = %+v, want AvailabilityError with mismatch error", obs)
+	}
+	if len(obs.Windows) != 0 || obs.Balance != nil {
+		t.Fatalf("foreign windows/balance leaked on mismatch: windows=%+v balance=%+v", obs.Windows, obs.Balance)
+	}
+	if obs.AccountStatus == nil || obs.AccountStatus.IdentityDigest != digestA {
+		t.Fatalf("account A digest overwritten or lost: %+v want %q", obs.AccountStatus, digestA)
+	}
+
+	// Mismatch even when CLI fails to observe status must still fail closed against req.Account.IdentityDigest.
+	p.Runner = fakeRunner{fn: func(_ context.Context, _ RunSpec) (RunResult, error) {
+		return RunResult{ExitCode: 1}, nil
+	}}
+	obs2 := p.Probe(context.Background(), ProbeRequest{
+		Account: account.Account{
+			AccountID:      "acct-a",
+			Provider:       account.ProviderClaude,
+			Mode:           state.IsolationNative,
+			Generation:     4,
+			IdentityDigest: digestA,
+		},
+		UsePlugin: true,
+	})
+	if obs2.Availability != AvailabilityError || obs2.Error != "plugin identity digest mismatch" {
+		t.Fatalf("mismatch with failed CLI obs = %+v, want AvailabilityError", obs2)
+	}
+	if len(obs2.Windows) != 0 || obs2.Balance != nil {
+		t.Fatalf("foreign windows/balance leaked when CLI unavailable: %+v", obs2)
+	}
+	if obs2.AccountStatus != nil && obs2.AccountStatus.IdentityDigest == digestB {
+		t.Fatalf("foreign digest B leaked into obs2: %+v", obs2.AccountStatus)
 	}
 }
 
@@ -406,6 +579,26 @@ func TestQuotaHelperProcess(t *testing.T) {
 		os.Exit(1)
 	case "sleep":
 		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	case "spawn_stubborn_grandchild":
+		pidFile := os.Getenv("PID_FILE")
+		child := exec.Command(os.Args[0], "-test.run=TestQuotaHelperProcess") //nolint:gosec // G204: test helper re-exec
+		child.Env = []string{
+			"GO_WANT_QUOTA_HELPER=stubborn_grandchild",
+			"PID_FILE=" + pidFile,
+		}
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	case "stubborn_grandchild":
+		signal.Ignore(syscall.SIGTERM)
+		pidFile := os.Getenv("PID_FILE")
+		tmp := pidFile + ".tmp"
+		_ = os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600) //nolint:gosec // G703: test helper pid file
+		_ = os.Rename(tmp, pidFile)                                     //nolint:gosec // G703: test helper pid file
+		time.Sleep(30 * time.Second)
 		os.Exit(0)
 	case "codex":
 		runFakeCodexServer()

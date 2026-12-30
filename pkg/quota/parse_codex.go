@@ -74,6 +74,7 @@ func ParseCodexAccountRead(raw []byte) (CodexAccountResult, error) {
 func ParseCodexRateLimits(raw []byte, lowThresholdBP int64) (CodexRateLimitsResult, error) {
 	var env struct {
 		OrdinaryUsageAllowed json.RawMessage            `json:"ordinaryUsageAllowed"`
+		RateLimitReachedType json.RawMessage            `json:"rateLimitReachedType"`
 		RateLimits           json.RawMessage            `json:"rateLimits"`
 		RateLimitsByLimitID  map[string]json.RawMessage `json:"rateLimitsByLimitId"`
 		// Kept raw so malformed reset credits never fail the usage observation.
@@ -86,7 +87,7 @@ func ParseCodexRateLimits(raw []byte, lowThresholdBP int64) (CodexRateLimitsResu
 		OrdinaryUsageAllowed: StrictBool(env.OrdinaryUsageAllowed),
 		Windows:              []QuotaWindow{},
 	}
-	topExhausted := res.OrdinaryUsageAllowed != nil && !*res.OrdinaryUsageAllowed
+	topExhausted := (res.OrdinaryUsageAllowed != nil && !*res.OrdinaryUsageAllowed) || isNonNullJSON(env.RateLimitReachedType)
 	res.Exhausted = topExhausted
 
 	buckets := env.RateLimitsByLimitID
@@ -96,62 +97,63 @@ func ParseCodexRateLimits(raw []byte, lowThresholdBP int64) (CodexRateLimitsResu
 			buckets = map[string]json.RawMessage{"codex": rlRaw}
 		}
 	}
-	if len(buckets) == 0 {
-		return res, nil
+	if len(buckets) > 0 {
+		keys := make([]string, 0, len(buckets))
+		for k := range buckets {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i] == "codex" {
+				return true
+			}
+			if keys[j] == "codex" {
+				return false
+			}
+			return keys[i] < keys[j]
+		})
+
+		for _, bucketID := range keys {
+			bucketRaw := bytes.TrimSpace(buckets[bucketID])
+			if len(bucketRaw) == 0 || bytes.Equal(bucketRaw, []byte("null")) {
+				continue
+			}
+			var b struct {
+				Primary              json.RawMessage `json:"primary"`
+				Secondary            json.RawMessage `json:"secondary"`
+				SpendControlReached  json.RawMessage `json:"spendControlReached"`
+				RateLimitReachedType json.RawMessage `json:"rateLimitReachedType"`
+				Credits              json.RawMessage `json:"credits"`
+			}
+			if err := json.Unmarshal(bucketRaw, &b); err != nil {
+				continue
+			}
+			if sc := StrictBool(b.SpendControlReached); sc != nil && res.SpendControlReached == nil {
+				res.SpendControlReached = sc
+			}
+			bucketExhausted := topExhausted || isNonNullJSON(b.RateLimitReachedType)
+			if bucketExhausted {
+				res.Exhausted = true
+			}
+			if bal := parseCodexCredits(b.Credits); bal != nil && res.Balance == nil {
+				res.Balance = bal
+			}
+
+			emitted := false
+			if w, ok := parseCodexWindow(bucketID, "primary", b.Primary, bucketExhausted, lowThresholdBP); ok {
+				res.Windows = append(res.Windows, w)
+				emitted = true
+			}
+			if w, ok := parseCodexWindow(bucketID, "secondary", b.Secondary, bucketExhausted, lowThresholdBP); ok {
+				res.Windows = append(res.Windows, w)
+				emitted = true
+			}
+			if !emitted && bucketExhausted {
+				res.Windows = append(res.Windows, exhaustedWindow(bucketID, bucketID, nil, nil, nil))
+			}
+		}
 	}
-
-	keys := make([]string, 0, len(buckets))
-	for k := range buckets {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i] == "codex" {
-			return true
-		}
-		if keys[j] == "codex" {
-			return false
-		}
-		return keys[i] < keys[j]
-	})
-
-	for _, bucketID := range keys {
-		bucketRaw := bytes.TrimSpace(buckets[bucketID])
-		if len(bucketRaw) == 0 || bytes.Equal(bucketRaw, []byte("null")) {
-			continue
-		}
-		var b struct {
-			Primary              json.RawMessage `json:"primary"`
-			Secondary            json.RawMessage `json:"secondary"`
-			SpendControlReached  json.RawMessage `json:"spendControlReached"`
-			RateLimitReachedType json.RawMessage `json:"rateLimitReachedType"`
-			Credits              json.RawMessage `json:"credits"`
-		}
-		if err := json.Unmarshal(bucketRaw, &b); err != nil {
-			continue
-		}
-		if sc := StrictBool(b.SpendControlReached); sc != nil && res.SpendControlReached == nil {
-			res.SpendControlReached = sc
-		}
-		bucketExhausted := topExhausted || isNonNullJSON(b.RateLimitReachedType)
-		if bucketExhausted {
-			res.Exhausted = true
-		}
-		if bal := parseCodexCredits(b.Credits); bal != nil && res.Balance == nil {
-			res.Balance = bal
-		}
-
-		emitted := false
-		if w, ok := parseCodexWindow(bucketID, "primary", b.Primary, bucketExhausted, lowThresholdBP); ok {
-			res.Windows = append(res.Windows, w)
-			emitted = true
-		}
-		if w, ok := parseCodexWindow(bucketID, "secondary", b.Secondary, bucketExhausted, lowThresholdBP); ok {
-			res.Windows = append(res.Windows, w)
-			emitted = true
-		}
-		if !emitted && bucketExhausted {
-			res.Windows = append(res.Windows, exhaustedWindow(bucketID, bucketID, nil, nil, nil))
-		}
+	if len(res.Windows) == 0 && res.Exhausted {
+		res.Windows = append(res.Windows, exhaustedWindow("codex", "codex", nil, nil, nil))
 	}
 	return res, nil
 }
