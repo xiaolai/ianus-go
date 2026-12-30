@@ -156,14 +156,18 @@ func TestWindowsJobObjectKillsTreeAndLiveness(t *testing.T) {
 		spec := windowsGrandchildSpec(t)
 		cmd := exec.Command(spec.Binary, spec.Args...) //nolint:gosec // G204: test launches own executable via cmd.exe.
 		cmd.Env = spec.Env
-		stdout, err := cmd.StdoutPipe()
+		stdout, stdoutW, err := os.Pipe()
 		if err != nil {
-			t.Fatalf("StdoutPipe: %v", err)
+			t.Fatalf("os.Pipe: %v", err)
 		}
+		defer func() { _ = stdout.Close() }()
+		cmd.Stdout = stdoutW
 		configureProcGroup(cmd)
 		if err := startAndAttach(cmd); err != nil {
+			_ = stdoutW.Close()
 			t.Fatalf("startAndAttach: %v", err)
 		}
+		_ = stdoutW.Close()
 		childPID := cmd.Process.Pid
 		t.Cleanup(func() {
 			releaseProcessJob(childPID)

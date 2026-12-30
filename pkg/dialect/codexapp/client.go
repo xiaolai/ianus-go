@@ -84,7 +84,7 @@ func newClient(tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOp
 			c.emitter.RawFrame("", "", label, c.frameScrubber.scrub(dir, raw))
 		},
 		OnMalformed: func(err error, raw json.RawMessage) {
-			c.emitter.ProtocolErr("", "", err, raw)
+			c.emitter.ProtocolErr("", "", err, scrubDiagnosticAccountFrame(raw))
 		},
 	})
 
@@ -238,12 +238,22 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		Model:    req.Model,
 	}, &resp)
 	if err != nil {
+		mapped := c.wrapCallError("turn/start", err)
 		if ctx.Err() != nil {
 			c.abandonTurn(req.NativeID, pt)
-		} else {
-			c.removeTurn(req.NativeID, pt)
+			return dialect.TurnResult{}, mapped
 		}
-		return dialect.TurnResult{}, c.wrapCallError("turn/start", err)
+		res, hasRes := c.removeTurnResult(req.NativeID, pt)
+		if errors.Is(mapped, dialect.ErrClientClosed) {
+			if hasRes {
+				if res.Status == "lost" {
+					return res, dialect.ErrClientClosed
+				}
+				return res, nil
+			}
+			return dialect.TurnResult{Status: "lost", Error: "connection closed"}, dialect.ErrClientClosed
+		}
+		return dialect.TurnResult{}, mapped
 	}
 
 	var matched *deferredCompletion

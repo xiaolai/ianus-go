@@ -102,8 +102,8 @@ func (p *Pool) Stop(ctx context.Context, key ServerKey) error {
 	}
 }
 
-// StopAll closes the pool, waits for any in-flight starts, and terminates every
-// managed process group cleanly.
+// StopAll closes the pool, stops committed servers immediately without waiting
+// for pending starts, and waits for any in-flight starts to unwind cleanly.
 func (p *Pool) StopAll(ctx context.Context) error {
 	p.mu.Lock()
 	p.closed = true
@@ -120,25 +120,29 @@ func (p *Pool) StopAll(ctx context.Context) error {
 		keys := make([]ServerKey, 0, len(p.entries))
 		for k, e := range p.entries {
 			if e.starting != nil {
-				wait = e.starting
-				break
+				if wait == nil {
+					wait = e.starting
+				}
+				continue
 			}
 			keys = append(keys, k)
-		}
-		if wait != nil {
-			p.mu.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
-			}
 		}
 		p.mu.Unlock()
 
 		for _, k := range keys {
 			if err := p.Stop(ctx, k); err != nil && firstErr == nil {
 				firstErr = err
+			}
+		}
+		if len(keys) > 0 {
+			continue
+		}
+		if wait != nil {
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
 	}

@@ -27,7 +27,9 @@ var sensitiveJSONKeys = map[string]struct{}{
 	"bearer_token":         {},
 }
 
-func isSensitiveJSONKey(k string) bool {
+// IsSensitiveJSONKey reports whether k matches the canonical sensitive JSON key
+// set (case-insensitive, '-' normalized to '_', plus any lgm_* prefix).
+func IsSensitiveJSONKey(k string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "-", "_"))
 	if _, ok := sensitiveJSONKeys[norm]; ok {
 		return true
@@ -84,7 +86,7 @@ func (r *Redactor) scrubJSONValue(v any) any {
 		out := make(map[string]any, len(x))
 		for k, elem := range x {
 			sk := r.RedactText(k)
-			if isSensitiveJSONKey(k) || isSensitiveJSONKey(sk) {
+			if IsSensitiveJSONKey(k) || IsSensitiveJSONKey(sk) {
 				out[sk] = r.scrubSensitiveJSONValue(elem)
 				continue
 			}

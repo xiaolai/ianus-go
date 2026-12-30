@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -191,5 +193,116 @@ func TestRunStdinPipeLeavesTrailingBytes(t *testing.T) {
 	}
 	if string(rest) != "second\n" {
 		t.Fatalf("trailing bytes in pipe = %q, want %q", string(rest), "second\n")
+	}
+}
+
+func TestRunRejectsBlockingNonFileStdinAndSupportsMemoryReaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	}()
+	if _, err := Run(ctx, Options{
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "cat"},
+		Stdin:  pr,
+	}); !errors.Is(err, ErrUnsupportedStdin) {
+		t.Fatalf("Run with io.PipeReader err = %v, want ErrUnsupportedStdin", err)
+	}
+
+	var out bytes.Buffer
+	code, err := Run(ctx, Options{
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "IFS= read -r line; printf 'BUF:%s\\n' \"$line\""},
+		Stdin:  bytes.NewBufferString("beta\n"),
+		Stdout: &out,
+	})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "BUF:beta") {
+		t.Fatalf("Run with bytes.Buffer = (%d, %v, %q)", code, err, out.String())
+	}
+
+	out.Reset()
+	code, err = Run(ctx, Options{
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "IFS= read -r line; printf 'RDR:%s\\n' \"$line\""},
+		Stdin:  bytes.NewReader([]byte("gamma\n")),
+		Stdout: &out,
+	})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "RDR:gamma") {
+		t.Fatalf("Run with bytes.Reader = (%d, %v, %q)", code, err, out.String())
+	}
+}
+
+func TestRunKillsDescendantHoldingSlaveAndCloseUnblocksRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var out bytes.Buffer
+	start := time.Now()
+	code, err := Run(ctx, Options{
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "sleep 30 & echo CHILD_PID=$!; exit 0"},
+		Stdout: &out,
+	})
+	elapsed := time.Since(start)
+	if err != nil || code != 0 {
+		t.Fatalf("Run descendant = (%d, %v, %q)", code, err, out.String())
+	}
+	if elapsed > 6*time.Second {
+		t.Fatalf("Run took too long with descendant holding slave: %v", elapsed)
+	}
+	_, after, ok := strings.Cut(out.String(), "CHILD_PID=")
+	if !ok {
+		t.Fatalf("missing CHILD_PID in output %q", out.String())
+	}
+	pidStr := strings.TrimSpace(strings.Split(after, "\n")[0])
+	pid, pErr := strconv.Atoi(pidStr)
+	if pErr != nil || pid <= 0 {
+		t.Fatalf("invalid CHILD_PID %q: %v", pidStr, pErr)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("descendant pid=%d survived Run teardown (kill 0 err=%v)", pid, err)
+	}
+
+	// Direct Read blocked on a silent child must unblock promptly on Close.
+	term, err := Open(ctx, Options{
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "sleep 30"},
+	})
+	if err != nil {
+		t.Fatalf("Open silent child: %v", err)
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64)
+		_, rErr := term.Read(buf)
+		readDone <- rErr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	closeStart := time.Now()
+	if err := term.Close(); err != nil {
+		t.Fatalf("Close silent child: %v", err)
+	}
+	select {
+	case rErr := <-readDone:
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			t.Fatalf("blocked Read after Close returned unexpected err: %v", rErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Read did not unblock after Close")
+	}
+	if time.Since(closeStart) > 2*time.Second {
+		t.Fatalf("Close took too long: %v", time.Since(closeStart))
 	}
 }

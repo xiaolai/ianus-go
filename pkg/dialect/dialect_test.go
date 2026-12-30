@@ -206,3 +206,117 @@ func TestSnakeCaseJSONTags(t *testing.T) {
 		}
 	}
 }
+
+func TestHelpersNilGuardsAndVersion(t *testing.T) {
+	if dialect.DefaultClientVersion != "1.0.1" {
+		t.Fatalf("DefaultClientVersion = %q, want 1.0.1", dialect.DefaultClientVersion)
+	}
+
+	// Nil Registry guards.
+	var nilReg *dialect.Registry
+	if d, ok := nilReg.Get(dialect.DialectACP); ok || d != nil {
+		t.Fatalf("nil Get = (%v, %v)", d, ok)
+	}
+	if d, ok := nilReg.ForProvider(dialect.ProviderAgy); ok || d != nil {
+		t.Fatalf("nil ForProvider = (%v, %v)", d, ok)
+	}
+	if d, ok := nilReg.ForProviderDialect(dialect.ProviderAgy, dialect.DialectACP); ok || d != nil {
+		t.Fatalf("nil ForProviderDialect = (%v, %v)", d, ok)
+	}
+	if list := nilReg.List(); list != nil {
+		t.Fatalf("nil List = %v, want nil", list)
+	}
+
+	// Non-nil Registry miss paths.
+	reg := dialect.NewRegistry(stubDialect{id: dialect.DialectACP, provider: dialect.ProviderAgy})
+	if _, ok := reg.Get(dialect.DialectCodexApp); ok {
+		t.Fatal("expected Get miss")
+	}
+	if _, ok := reg.ForProvider(dialect.ProviderCodex); ok {
+		t.Fatal("expected ForProvider miss")
+	}
+
+	// Error formatting.
+	authErr := &dialect.AuthError{Provider: dialect.ProviderCodex, Code: -32000, Message: "login"}
+	if got := authErr.Error(); !strings.Contains(got, "codex") || !strings.Contains(got, "-32000") || !strings.Contains(got, "login") {
+		t.Fatalf("AuthError.Error = %q", got)
+	}
+	nfErr := &dialect.MethodNotFoundError{Provider: dialect.ProviderAgy, Method: "x/y", Code: -32601, Message: "missing"}
+	if got := nfErr.Error(); !strings.Contains(got, "agy") || !strings.Contains(got, "x/y") || !strings.Contains(got, "missing") {
+		t.Fatalf("MethodNotFoundError.Error = %q", got)
+	}
+
+	// ResolveBinary, CopyEnv, ClientIdentity, CloneRaw.
+	if got := dialect.ResolveBinary("  /usr/local/bin/x  ", "x"); got != "/usr/local/bin/x" {
+		t.Fatalf("ResolveBinary override = %q", got)
+	}
+	if got := dialect.ResolveBinary("   ", "fallback"); got != "fallback" {
+		t.Fatalf("ResolveBinary fallback = %q", got)
+	}
+	if got := dialect.CopyEnv(nil); got != nil {
+		t.Fatalf("CopyEnv(nil) = %v, want nil", got)
+	}
+	origEnv := []string{"A=1"}
+	cpEnv := dialect.CopyEnv(origEnv)
+	cpEnv[0] = "A=2"
+	if origEnv[0] != "A=1" {
+		t.Fatal("CopyEnv aliased original slice")
+	}
+	name, ver := dialect.ClientIdentity(dialect.AttachOptions{})
+	if name != dialect.DefaultClientName || ver != "1.0.1" {
+		t.Fatalf("ClientIdentity defaults = (%q, %q)", name, ver)
+	}
+	name, ver = dialect.ClientIdentity(dialect.AttachOptions{ClientName: " custom ", ClientVersion: " 2.0.0 "})
+	if name != "custom" || ver != "2.0.0" {
+		t.Fatalf("ClientIdentity custom = (%q, %q)", name, ver)
+	}
+	if dialect.CloneRaw(nil) != nil {
+		t.Fatal("CloneRaw(nil) should return nil")
+	}
+
+	// Nil Emitter, nil Sink, default redactor, real clock.
+	var nilEm *dialect.Emitter
+	nilEm.RawFrame("s", "t", dialect.DirectionClientToServer, nil)
+	nilEm.Event(activity.LevelL0, activity.KindSessionState, "s", "t", nil, nil)
+	nilEm.ProtocolErr("s", "t", errors.New("ignored"), nil)
+
+	var seenErr error
+	var seenRaw json.RawMessage
+	emNoSink := dialect.NewEmitter(dialect.ProviderCodex, dialect.DialectCodexApp, dialect.Callbacks{
+		OnProtocolErr: func(err error, raw json.RawMessage) {
+			seenErr = err
+			seenRaw = raw
+		},
+	}, dialect.AttachOptions{})
+	emNoSink.RawFrame("s", "t", dialect.DirectionServerToClient, json.RawMessage(`{}`))
+	emNoSink.Event(activity.LevelL0, activity.KindSessionState, "s", "t", map[string]string{"k": "v"}, nil)
+	emNoSink.ProtocolErr("s", "t", nil, json.RawMessage(`{"email":"alice@example.com"}`))
+	if seenErr != nil {
+		t.Fatalf("expected nil error to be ignored, got %v", seenErr)
+	}
+	emNoSink.ProtocolErr("s", "t", errors.New("bad"), json.RawMessage(`{"nested":[{"email":"alice@example.com"}]}`))
+	if seenErr == nil || strings.Contains(string(seenRaw), "alice@example.com") {
+		t.Fatalf("ProtocolErr leaked email: err=%v raw=%s", seenErr, seenRaw)
+	}
+
+	// ScrubEmailFields covers empty, whitespace, valid JSON, non-email JSON, and truncated JSON.
+	if got := dialect.ScrubEmailFields(nil); got != nil {
+		t.Fatalf("ScrubEmailFields(nil) = %v", got)
+	}
+	if got := dialect.ScrubEmailFields(json.RawMessage("   ")); string(got) != "   " {
+		t.Fatalf("ScrubEmailFields(whitespace) = %q", got)
+	}
+	if got := dialect.ScrubEmailFields(json.RawMessage(`{"ok":true}`)); string(got) != `{"ok":true}` {
+		t.Fatalf("ScrubEmailFields(no-email) = %s", got)
+	}
+	malformed := json.RawMessage(`{"id":9,"result":{"email":"late@example.com"`)
+	scrubbed := string(dialect.ScrubEmailFields(malformed))
+	if strings.Contains(scrubbed, "late@example.com") || !strings.Contains(scrubbed, activity.RedactedPlaceholder) {
+		t.Fatalf("ScrubEmailFields(malformed) = %q", scrubbed)
+	}
+	trailing := json.RawMessage(`{"email":"first@example.com"} {"email":"second@example.com"}`)
+	scrubbedTrail := string(dialect.ScrubEmailFields(trailing))
+	if strings.Contains(scrubbedTrail, "first@example.com") || strings.Contains(scrubbedTrail, "second@example.com") {
+		t.Fatalf("ScrubEmailFields(trailing) leaked email: %q", scrubbedTrail)
+	}
+}

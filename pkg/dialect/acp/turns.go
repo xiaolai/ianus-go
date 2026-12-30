@@ -300,26 +300,6 @@ func (c *Client) handlePromptError(req dialect.StartTurnRequest, err error, summ
 	}, mapped
 }
 
-// CancelTurn sends the ACP session/cancel notification for nativeID.
-// When turnID is non-empty, it rejects stale or mismatched turn IDs before
-// dispatching session/cancel and serializes targeting against turn replacement.
-func (c *Client) CancelTurn(ctx context.Context, nativeID, turnID string) error {
-	c.cancelMu.Lock()
-	defer c.cancelMu.Unlock()
-	c.mu.Lock()
-	closed := c.closed
-	ap := c.activePrompts[nativeID]
-	match := ap != nil && ap.turnID == turnID && !ap.abandoned && !ap.done
-	c.mu.Unlock()
-	if closed {
-		return dialect.ErrClientClosed
-	}
-	if turnID != "" && !match {
-		return fmt.Errorf("%w: %s", dialect.ErrTurnNotFound, turnID)
-	}
-	return c.wrapCallError("session/cancel", c.conn.Notify(ctx, "session/cancel", sessionIDParams{SessionID: nativeID}))
-}
-
 func (c *Client) markFirstOutput(nativeID string) {
 	if c.cb.OnFirstOutput == nil {
 		return

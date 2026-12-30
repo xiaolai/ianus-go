@@ -183,6 +183,9 @@ func (p *Pool) spawnAndCommit(
 		p.mu.Lock()
 		dec := p.stepLocked(e, state.EvServerHandshakeFail, err)
 		attempts, lastErr := e.attempts, e.lastErr
+		if p.closed && p.entries[key] == e {
+			delete(p.entries, key)
+		}
 		finishStart()
 		p.mu.Unlock()
 		p.notifyState(ctx, serverID, key, ProcessIdentity{}, dec, attempts, lastErr, err)
@@ -199,6 +202,9 @@ func (p *Pool) spawnAndCommit(
 			p.mu.Lock()
 			dec := p.stepLocked(e, state.EvServerHandshakeFail, err)
 			attempts, lastErr := e.attempts, e.lastErr
+			if p.closed && p.entries[key] == e {
+				delete(p.entries, key)
+			}
 			finishStart()
 			p.mu.Unlock()
 			p.notifyState(cleanupCtx, serverID, key, ProcessIdentity{}, dec, attempts, lastErr, err)
@@ -219,6 +225,9 @@ func (p *Pool) spawnAndCommit(
 		}
 		cancel()
 		p.mu.Lock()
+		if p.closed && p.entries[key] == e {
+			delete(p.entries, key)
+		}
 		finishStart()
 		p.mu.Unlock()
 		return nil, false, ErrPoolClosed

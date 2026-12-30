@@ -15,6 +15,7 @@ var (
 	ErrUnsupportedPlatform = errors.New("pty: unsupported platform")
 	ErrInvalidCommand      = errors.New("pty: binary path is required")
 	ErrTerminalClosed      = errors.New("pty: terminal closed")
+	ErrUnsupportedStdin    = errors.New("pty: non-file blocking stdin reader is unsupported")
 )
 
 // Options configures an opt-in PTY subprocess session.

@@ -30,10 +30,18 @@ type pendingTurn struct {
 	interruptRequested bool
 	abandoned          bool
 	done               bool
+	sent               chan struct{}
+	sentOnce           sync.Once
 	approvalCtx        context.Context
 	cancelApproval     context.CancelFunc
 	firstOutDone       chan struct{}
 	ch                 chan turnOutcome
+}
+
+func (pt *pendingTurn) markSent() {
+	if pt != nil {
+		pt.sentOnce.Do(func() { close(pt.sent) })
+	}
 }
 
 type firstOutputTask struct {
@@ -64,7 +72,7 @@ type Client struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	writeMu       sync.Mutex
+	writeSem      chan struct{}
 	reqSeq        atomic.Int64
 	reqQueue      chan controlTask
 	firstOutputCh chan struct{}
@@ -72,6 +80,7 @@ type Client struct {
 	cancelMu         sync.Mutex
 	mu               sync.Mutex
 	closed           bool
+	used             bool
 	nativeSession    string
 	logicalSession   string
 	agentVersion     string
@@ -94,6 +103,7 @@ func newClient(tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOp
 		ctx:           ctx,
 		cancel:        cancel,
 		closedCh:      make(chan struct{}),
+		writeSem:      make(chan struct{}, 1),
 		reqQueue:      make(chan controlTask, controlQueueSize),
 		firstOutputCh: make(chan struct{}, 1),
 		pendingCtrl:   make(map[string]chan controlResponseBody),
@@ -167,11 +177,17 @@ func (*Client) ResumeSession(_ context.Context, _ dialect.ResumeSessionRequest) 
 	return dialect.ErrUnsupported
 }
 
-// CloseSession clears local session tracking.
+// CloseSession clears local session tracking and retires the subprocess once
+// a turn has been sent on the stream so a subsequent distinct logical session
+// cannot inherit prior conversation context.
 func (c *Client) CloseSession(_ context.Context, _ string) error {
 	c.mu.Lock()
 	c.logicalSession = ""
+	shouldClose := c.used
 	c.mu.Unlock()
+	if shouldClose {
+		return c.Close()
+	}
 	return nil
 }
 
@@ -197,6 +213,7 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 	pt := &pendingTurn{
 		sessionID:      req.SessionID,
 		turnID:         req.TurnID,
+		sent:           make(chan struct{}),
 		approvalCtx:    approvalCtx,
 		cancelApproval: cancelApproval,
 		ch:             make(chan turnOutcome, 1),
@@ -212,13 +229,18 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		NativeID string `json:"native_id,omitempty"`
 	}{NativeID: req.NativeID}, nil)
 
-	if err := c.writeJSON(req.SessionID, req.TurnID, outboundUserMessage{
+	if err := c.writeJSON(ctx, req.SessionID, req.TurnID, outboundUserMessage{
 		Type:    "user",
 		Message: outboundMessageBody{Role: "user", Content: req.Prompt},
+	}, func() {
+		c.mu.Lock()
+		c.used = true
+		c.mu.Unlock()
 	}); err != nil {
 		c.removeTurn(pt)
 		return dialect.TurnResult{}, err
 	}
+	pt.markSent()
 
 	select {
 	case out := <-pt.ch:
@@ -259,11 +281,11 @@ func (c *Client) sendControlRequest(ctx context.Context, reqID string, body any)
 	c.mu.Unlock()
 
 	sid, tid := c.sessionAndTurn()
-	if err := c.writeJSON(sid, tid, outboundControlRequest{
+	if err := c.writeJSON(ctx, sid, tid, outboundControlRequest{
 		Type:      "control_request",
 		RequestID: reqID,
 		Request:   body,
-	}); err != nil {
+	}, nil); err != nil {
 		c.deletePendingCtrl(reqID)
 		return controlResponseBody{}, err
 	}
@@ -287,33 +309,6 @@ func (c *Client) awaitControlResponse(ctx context.Context, reqID string, ch <-ch
 		c.deletePendingCtrl(reqID)
 		return controlResponseBody{}, dialect.ErrClientClosed
 	}
-}
-
-func (c *Client) writeJSON(sessionID, turnID string, v any) error {
-	payload, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	line := make([]byte, len(payload)+1)
-	copy(line, payload)
-	line[len(payload)] = '\n'
-
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	select {
-	case <-c.closedCh:
-		return dialect.ErrClientClosed
-	default:
-	}
-	n, err := c.w.Write(line)
-	if err != nil {
-		return err
-	}
-	if n < len(line) {
-		return io.ErrShortWrite
-	}
-	c.emitter.RawFrame(sessionID, turnID, dialect.DirectionClientToServer, payload)
-	return nil
 }
 
 func (c *Client) deletePendingCtrl(reqID string) {

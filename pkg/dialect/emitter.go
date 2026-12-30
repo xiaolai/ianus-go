@@ -1,12 +1,20 @@
 package dialect
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/state"
+)
+
+var (
+	diagEmailFieldRe = regexp.MustCompile(`(?i)("email"\s*:\s*")([^"\\]+)`)
+	diagEmailAddrRe  = regexp.MustCompile(`(?i)\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b`)
 )
 
 // Emitter formats, redacts, and forwards L0/L1/L2 envelopes to an EventSink.
@@ -96,7 +104,7 @@ func (e *Emitter) ProtocolErr(sessionID, turnID string, err error, raw json.RawM
 	if e == nil || err == nil {
 		return
 	}
-	redRaw := e.redactor.RedactJSON(CloneRaw(raw))
+	redRaw := e.redactor.RedactJSON(ScrubEmailFields(CloneRaw(raw)))
 	if e.sink != nil {
 		e.Event(activity.LevelL0, activity.KindDiagnosticStderr, sessionID, turnID, struct {
 			Error string `json:"error"`
@@ -105,6 +113,70 @@ func (e *Emitter) ProtocolErr(sessionID, turnID string, err error, raw json.RawM
 	if e.onProtocolErr != nil {
 		e.onProtocolErr(err, redRaw)
 	}
+}
+
+// ScrubEmailFields recursively redacts email fields in valid JSON payloads and
+// falls back to regex email scrubbing for malformed diagnostic frames.
+func ScrubEmailFields(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return scrubEmailText(raw)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return scrubEmailText(raw)
+	}
+	if !redactEmailValue(val) {
+		return raw
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(val); err != nil {
+		return scrubEmailText(raw)
+	}
+	return json.RawMessage(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
+}
+
+func scrubEmailText(raw json.RawMessage) json.RawMessage {
+	out := diagEmailFieldRe.ReplaceAllString(string(raw), "${1}"+activity.RedactedPlaceholder)
+	out = diagEmailAddrRe.ReplaceAllString(out, activity.RedactedPlaceholder)
+	return json.RawMessage(out)
+}
+
+func redactEmailValue(v any) bool {
+	changed := false
+	switch x := v.(type) {
+	case map[string]any:
+		for k, elem := range x {
+			if strings.EqualFold(k, "email") {
+				if s, ok := elem.(string); ok && s != "" && s != activity.RedactedPlaceholder {
+					x[k] = activity.RedactedPlaceholder
+					changed = true
+				}
+				continue
+			}
+			if redactEmailValue(elem) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, elem := range x {
+			if redactEmailValue(elem) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 func (e *Emitter) now() time.Time {

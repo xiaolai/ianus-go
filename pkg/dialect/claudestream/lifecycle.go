@@ -11,52 +11,79 @@ import (
 )
 
 // CancelTurn sends control_request subtype=interrupt and waits for control_response.
-// When turnID is non-empty, it rejects stale or mismatched turn IDs before
-// marking interruptRequested or writing on the wire, and serializes targeting
-// against new turn admission.
+// When an active turn has not yet finished writing its initial user frame to
+// the wire, CancelTurn waits for pt.sent (or close/ctx) and revalidates turn
+// identity before writing interrupt so interrupt never precedes user.
 func (c *Client) CancelTurn(ctx context.Context, _, turnID string) error {
 	reqID := fmt.Sprintf("req_intr_%d", c.reqSeq.Add(1))
 	ch := make(chan controlResponseBody, 1)
 
-	c.cancelMu.Lock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		c.cancelMu.Unlock()
-		return dialect.ErrClientClosed
-	}
-	var pt *pendingTurn
-	var sid, tid string
-	if turnID != "" {
-		if c.activeTurn == nil || c.activeTurn.turnID != turnID {
+	var (
+		pt       *pendingTurn
+		waited   *pendingTurn
+		sid, tid string
+	)
+	for {
+		c.cancelMu.Lock()
+		c.mu.Lock()
+		if c.closed {
 			c.mu.Unlock()
 			c.cancelMu.Unlock()
-			return fmt.Errorf("%w: %s", dialect.ErrTurnNotFound, turnID)
+			return dialect.ErrClientClosed
 		}
-		pt = c.activeTurn
-		sid, tid = pt.sessionID, pt.turnID
-	} else if c.activeTurn != nil {
-		pt = c.activeTurn
-		sid, tid = pt.sessionID, pt.turnID
-	} else {
-		sid = c.logicalSession
-	}
-	if err := ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			c.cancelMu.Unlock()
+			return err
+		}
+		pt, tid = nil, ""
+		if turnID != "" {
+			if c.activeTurn == nil || c.activeTurn.turnID != turnID || (c.activeTurn.done && !c.activeTurn.abandoned) || (waited != nil && c.activeTurn != waited) {
+				c.mu.Unlock()
+				c.cancelMu.Unlock()
+				return fmt.Errorf("%w: %s", dialect.ErrTurnNotFound, turnID)
+			}
+			pt = c.activeTurn
+			sid, tid = pt.sessionID, pt.turnID
+		} else if waited != nil && (c.activeTurn == nil || c.activeTurn != waited || (c.activeTurn.done && !c.activeTurn.abandoned)) {
+			c.mu.Unlock()
+			c.cancelMu.Unlock()
+			return nil
+		} else if c.activeTurn != nil {
+			pt = c.activeTurn
+			sid, tid = pt.sessionID, pt.turnID
+		} else {
+			sid = c.logicalSession
+		}
+		if pt != nil {
+			select {
+			case <-pt.sent:
+			default:
+				waited = pt
+				sentCh := pt.sent
+				c.mu.Unlock()
+				c.cancelMu.Unlock()
+				select {
+				case <-sentCh:
+					continue
+				case <-c.closedCh:
+					return dialect.ErrClientClosed
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			pt.interruptRequested = true
+		}
+		c.pendingCtrl[reqID] = ch
 		c.mu.Unlock()
-		c.cancelMu.Unlock()
-		return err
+		break
 	}
-	if pt != nil {
-		pt.interruptRequested = true
-	}
-	c.pendingCtrl[reqID] = ch
-	c.mu.Unlock()
 
-	writeErr := c.writeJSON(sid, tid, outboundControlRequest{
+	writeErr := c.writeJSON(ctx, sid, tid, outboundControlRequest{
 		Type:      "control_request",
 		RequestID: reqID,
 		Request:   map[string]string{"subtype": "interrupt"},
-	})
+	}, nil)
 	c.cancelMu.Unlock()
 
 	if writeErr != nil {
@@ -97,6 +124,7 @@ func (c *Client) shutdown(drainCompleted bool) error {
 		}
 		if c.activeTurn != nil {
 			cancelApproval = c.activeTurn.cancelApproval
+			c.activeTurn.markSent()
 			if !c.activeTurn.done {
 				c.activeTurn.done = true
 				c.activeTurn.ch <- turnOutcome{
@@ -149,6 +177,7 @@ func (c *Client) removeTurn(pt *pendingTurn) {
 	if c.activeTurn == pt {
 		c.activeTurn = nil
 	}
+	pt.markSent()
 	if !pt.done {
 		pt.done = true
 		cancelApproval = pt.cancelApproval
@@ -296,91 +325,4 @@ func (c *Client) clearInterruptRequested(pt *pendingTurn) {
 		pt.interruptRequested = false
 	}
 	c.mu.Unlock()
-}
-
-func (c *Client) markFirstOutput() {
-	if c.cb.OnFirstOutput == nil {
-		return
-	}
-	c.mu.Lock()
-	if c.closed || c.activeTurn == nil || c.activeTurn.abandoned || c.activeTurn.firstOutput {
-		c.mu.Unlock()
-		return
-	}
-	done := make(chan struct{})
-	c.activeTurn.firstOutput = true
-	c.activeTurn.firstOutDone = done
-	c.firstOutputQueue = append(c.firstOutputQueue, firstOutputTask{
-		turnID: c.activeTurn.turnID,
-		pt:     c.activeTurn,
-		done:   done,
-	})
-	c.mu.Unlock()
-
-	select {
-	case c.firstOutputCh <- struct{}{}:
-	default:
-	}
-}
-
-func (c *Client) firstOutputWorker() {
-	defer c.wg.Done()
-	defer c.dropFirstOutputQueue()
-	for {
-		select {
-		case <-c.closedCh:
-			c.drainFirstOutputQueue(true)
-			return
-		case <-c.firstOutputCh:
-			c.drainFirstOutputQueue(false)
-		}
-	}
-}
-
-func (c *Client) drainFirstOutputQueue(closing bool) {
-	for {
-		c.mu.Lock()
-		if len(c.firstOutputQueue) == 0 {
-			c.mu.Unlock()
-			return
-		}
-		task := c.firstOutputQueue[0]
-		if !closing && c.closed && !task.completed {
-			c.mu.Unlock()
-			return
-		}
-		c.firstOutputQueue[0] = firstOutputTask{}
-		c.firstOutputQueue = c.firstOutputQueue[1:]
-		skip := (task.pt != nil && task.pt.abandoned) || ((closing || c.closed) && !task.completed)
-		task.pt = nil
-		c.mu.Unlock()
-
-		if !skip {
-			c.cb.OnFirstOutput(task.turnID)
-		}
-		close(task.done)
-	}
-}
-
-func (c *Client) dropFirstOutputQueue() {
-	c.mu.Lock()
-	dropped := c.firstOutputQueue
-	c.firstOutputQueue = nil
-	c.mu.Unlock()
-	for _, task := range dropped {
-		close(task.done)
-	}
-}
-
-func (c *Client) waitFirstOutput(ctx context.Context, pt *pendingTurn) {
-	c.mu.Lock()
-	done := pt.firstOutDone
-	c.mu.Unlock()
-	if done == nil {
-		return
-	}
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
 }

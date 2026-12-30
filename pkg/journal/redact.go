@@ -4,35 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"strings"
 
 	"github.com/xiaolai/ianus-go/pkg/activity"
 )
-
-var sensitiveJSONKeys = map[string]struct{}{
-	"access_token":         {},
-	"refresh_token":        {},
-	"id_token":             {},
-	"api_key":              {},
-	"apikey":               {},
-	"authorization":        {},
-	"password":             {},
-	"secret":               {},
-	"token":                {},
-	"cookie":               {},
-	"auth_token":           {},
-	"anthropic_auth_token": {},
-	"x_api_key":            {},
-	"client_secret":        {},
-	"private_key":          {},
-	"bearer_token":         {},
-}
-
-func isSensitiveJSONKey(k string) bool {
-	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "-", "_"))
-	_, ok := sensitiveJSONKeys[norm]
-	return ok
-}
 
 // redactText applies any caller-injected dynamic secret scrubber first (for
 // exact-literal custom tokens without known prefixes), then unconditionally
@@ -101,7 +75,7 @@ func scrubValue(v any, custom RedactFunc) any {
 		out := make(map[string]any, len(x))
 		for k, elem := range x {
 			sk := redactText(k, custom)
-			if isSensitiveJSONKey(k) {
+			if activity.IsSensitiveJSONKey(k) || activity.IsSensitiveJSONKey(sk) {
 				out[sk] = scrubSensitiveValue(elem, custom)
 				continue
 			}
