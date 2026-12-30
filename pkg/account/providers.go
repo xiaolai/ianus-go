@@ -106,10 +106,11 @@ func ValidateGrokSocketPath(sock string) error {
 }
 
 // resolveGrokLeaderSock returns a validated <=103-byte Unix socket path for
-// grok. When <tmpDir>/grok_leader.sock exceeds MaxUnixSocketPathLen, it creates
-// a short 0o700 fallback dir under os.TempDir() (or /tmp if needed) and returns
-// that fallback dir so callers can remove it on shutdown.
-func resolveGrokLeaderSock(profileDir, tmpDir string) (sockPath string, fallbackDir string, err error) {
+// grok. When <tmpDir>/grok_leader.sock exceeds MaxUnixSocketPathLen, it resolves
+// a short fallback path under os.TempDir() (or /tmp if needed). When createDir
+// is true, it creates the short 0o700 fallback dir and returns fallbackDir so
+// callers can remove it on shutdown.
+func resolveGrokLeaderSock(profileDir, tmpDir string, createDir bool) (sockPath string, fallbackDir string, err error) {
 	preferred := filepath.Join(tmpDir, "grok_leader.sock")
 	if len(preferred) <= MaxUnixSocketPathLen {
 		return preferred, "", nil
@@ -126,6 +127,12 @@ func resolveGrokLeaderSock(profileDir, tmpDir string) (sockPath string, fallback
 		dir := filepath.Join(base, shortTag)
 		sock := filepath.Join(dir, "g.sock")
 		if len(sock) <= MaxUnixSocketPathLen {
+			if !createDir {
+				if lErr := rejectLeafSymlink(dir); lErr != nil {
+					return "", "", lErr
+				}
+				return sock, "", nil
+			}
 			if mkErr := ensureDirNoFollow(dir); mkErr != nil {
 				return "", "", mkErr
 			}

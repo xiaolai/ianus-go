@@ -31,6 +31,33 @@ func (w WindowStatus) String() string {
 	}
 }
 
+// MarshalText implements encoding.TextMarshaler.
+func (w WindowStatus) MarshalText() ([]byte, error) {
+	switch w {
+	case WindowUnknown, WindowAvailable, WindowLow, WindowExhausted:
+		return []byte(w.String()), nil
+	default:
+		return nil, fmt.Errorf("model: invalid WindowStatus(%d)", w)
+	}
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (w *WindowStatus) UnmarshalText(text []byte) error {
+	switch string(text) {
+	case "unknown":
+		*w = WindowUnknown
+	case "available":
+		*w = WindowAvailable
+	case "low":
+		*w = WindowLow
+	case "exhausted":
+		*w = WindowExhausted
+	default:
+		return fmt.Errorf("model: invalid WindowStatus %q", string(text))
+	}
+	return nil
+}
+
 // CooldownKind distinguishes rate-limit cooldowns from timeout cooldowns.
 // Numeric values match verification/quota/vectors.json 1:1.
 type CooldownKind uint8
@@ -53,6 +80,31 @@ func (c CooldownKind) String() string {
 	default:
 		return fmt.Sprintf("CooldownKind(%d)", c)
 	}
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (c CooldownKind) MarshalText() ([]byte, error) {
+	switch c {
+	case CooldownNone, CooldownQuota429, CooldownTimeout:
+		return []byte(c.String()), nil
+	default:
+		return nil, fmt.Errorf("model: invalid CooldownKind(%d)", c)
+	}
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (c *CooldownKind) UnmarshalText(text []byte) error {
+	switch string(text) {
+	case "none":
+		*c = CooldownNone
+	case "quota_429":
+		*c = CooldownQuota429
+	case "timeout":
+		*c = CooldownTimeout
+	default:
+		return fmt.Errorf("model: invalid CooldownKind %q", string(text))
+	}
+	return nil
 }
 
 const (

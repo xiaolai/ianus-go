@@ -178,16 +178,22 @@ func (p *Prober) normalizeRequest(req ProbeRequest) ProbeRequest {
 }
 
 func baseObservation(req ProbeRequest, src Source) Observation {
+	var ttlSec int64
+	if req.TTL > 0 {
+		ttlSec = int64(req.TTL / time.Second)
+	}
 	return Observation{
 		AccountID:    req.Account.AccountID,
 		Provider:     req.Account.Provider,
 		Generation:   req.Account.Generation,
+		Mode:         req.Account.Mode,
 		Source:       src,
 		Scope:        ScopeAccount,
 		ScopeKey:     "",
 		Availability: AvailabilityUnavailable,
 		FetchedAt:    req.Now,
 		TTL:          req.TTL,
+		TTLSeconds:   ttlSec,
 		Windows:      []QuotaWindow{},
 	}
 }
@@ -251,6 +257,12 @@ func (p *Prober) invokePlugin(ctx context.Context, pl Plugin, req ProbeRequest) 
 	}
 	if obs.TTL <= 0 {
 		obs.TTL = req.TTL
+	}
+	if obs.TTLSeconds <= 0 && obs.TTL > 0 {
+		obs.TTLSeconds = int64(obs.TTL / time.Second)
+	}
+	if obs.Mode == 0 && req.Account.Mode != 0 {
+		obs.Mode = req.Account.Mode
 	}
 	if obs.Windows == nil {
 		obs.Windows = []QuotaWindow{}

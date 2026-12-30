@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/xiaolai/ianus-go/pkg/quota/model"
@@ -205,5 +206,76 @@ func TestPassiveTimeoutGenBumpFreshnessCooldown(t *testing.T) {
 	}
 	if model.IsCooldownActive(s, 500) {
 		t.Fatal("cooldown should be inactive at 500 == 500")
+	}
+}
+
+func TestEnumTextAndJSONRoundTrip(t *testing.T) {
+	wsCases := []struct {
+		val  model.WindowStatus
+		text string
+	}{
+		{model.WindowUnknown, "unknown"},
+		{model.WindowAvailable, "available"},
+		{model.WindowLow, "low"},
+		{model.WindowExhausted, "exhausted"},
+	}
+	for _, tc := range wsCases {
+		b, err := tc.val.MarshalText()
+		if err != nil || string(b) != tc.text {
+			t.Fatalf("WindowStatus(%d).MarshalText = (%q, %v), want %q", tc.val, b, err, tc.text)
+		}
+		var got model.WindowStatus
+		if err := got.UnmarshalText(b); err != nil || got != tc.val {
+			t.Fatalf("WindowStatus.UnmarshalText(%q) = (%d, %v), want %d", b, got, err, tc.val)
+		}
+		jb, err := json.Marshal(tc.val)
+		if err != nil || string(jb) != `"`+tc.text+`"` {
+			t.Fatalf("WindowStatus(%d) json.Marshal = (%s, %v)", tc.val, jb, err)
+		}
+		var jGot model.WindowStatus
+		if err := json.Unmarshal(jb, &jGot); err != nil || jGot != tc.val {
+			t.Fatalf("WindowStatus json.Unmarshal(%s) = (%d, %v)", jb, jGot, err)
+		}
+	}
+	if _, err := model.WindowStatus(99).MarshalText(); err == nil {
+		t.Fatal("expected error marshaling invalid WindowStatus")
+	}
+	var badWS model.WindowStatus
+	if err := badWS.UnmarshalText([]byte("invalid")); err == nil {
+		t.Fatal("expected error unmarshaling invalid WindowStatus")
+	}
+
+	cdCases := []struct {
+		val  model.CooldownKind
+		text string
+	}{
+		{model.CooldownNone, "none"},
+		{model.CooldownQuota429, "quota_429"},
+		{model.CooldownTimeout, "timeout"},
+	}
+	for _, tc := range cdCases {
+		b, err := tc.val.MarshalText()
+		if err != nil || string(b) != tc.text {
+			t.Fatalf("CooldownKind(%d).MarshalText = (%q, %v), want %q", tc.val, b, err, tc.text)
+		}
+		var got model.CooldownKind
+		if err := got.UnmarshalText(b); err != nil || got != tc.val {
+			t.Fatalf("CooldownKind.UnmarshalText(%q) = (%d, %v), want %d", b, got, err, tc.val)
+		}
+		jb, err := json.Marshal(tc.val)
+		if err != nil || string(jb) != `"`+tc.text+`"` {
+			t.Fatalf("CooldownKind(%d) json.Marshal = (%s, %v)", tc.val, jb, err)
+		}
+		var jGot model.CooldownKind
+		if err := json.Unmarshal(jb, &jGot); err != nil || jGot != tc.val {
+			t.Fatalf("CooldownKind json.Unmarshal(%s) = (%d, %v)", jb, jGot, err)
+		}
+	}
+	if _, err := model.CooldownKind(99).MarshalText(); err == nil {
+		t.Fatal("expected error marshaling invalid CooldownKind")
+	}
+	var badCD model.CooldownKind
+	if err := badCD.UnmarshalText([]byte("invalid")); err == nil {
+		t.Fatal("expected error unmarshaling invalid CooldownKind")
 	}
 }

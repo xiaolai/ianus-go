@@ -124,18 +124,9 @@ func (m *Manager) Resolve(ctx context.Context, accountID string, expectedGen int
 		return ResolvedProfile{}, err
 	}
 
-	be, hasBE := m.lookupBackendEnv(acct.AccountID)
-	if hasBE {
-		if acct.Mode == state.IsolationNative {
-			return ResolvedProfile{}, fmt.Errorf("%w: account=%s", ErrBackendEnvNativeForbidden, acct.AccountID)
-		}
-		if acct.Provider != ProviderClaude {
-			return ResolvedProfile{}, fmt.Errorf("%w: account=%s provider=%s", ErrBackendEnvProvider, acct.AccountID, acct.Provider)
-		}
-		if acct.BackendEnvRef != "" && be.Ref != acct.BackendEnvRef {
-			return ResolvedProfile{}, fmt.Errorf("%w: account=%s ref=%q want=%q", ErrIdentityMismatch, acct.AccountID, be.Ref, acct.BackendEnvRef)
-		}
-		m.registerSecrets(be.Secrets())
+	be, hasBE, err := m.resolveBackendEnv(acct)
+	if err != nil {
+		return ResolvedProfile{}, err
 	}
 
 	if acct.Mode == state.IsolationNative {
@@ -151,6 +142,24 @@ func (m *Manager) Resolve(ctx context.Context, accountID string, expectedGen int
 	}
 
 	return m.resolveIsolated(acct, be, hasBE)
+}
+
+func (m *Manager) resolveBackendEnv(acct Account) (BackendEnv, bool, error) {
+	be, hasBE := m.lookupBackendEnv(acct.AccountID)
+	if !hasBE {
+		return BackendEnv{}, false, nil
+	}
+	if acct.Mode == state.IsolationNative {
+		return BackendEnv{}, false, fmt.Errorf("%w: account=%s", ErrBackendEnvNativeForbidden, acct.AccountID)
+	}
+	if acct.Provider != ProviderClaude {
+		return BackendEnv{}, false, fmt.Errorf("%w: account=%s provider=%s", ErrBackendEnvProvider, acct.AccountID, acct.Provider)
+	}
+	if acct.BackendEnvRef != "" && be.Ref != acct.BackendEnvRef {
+		return BackendEnv{}, false, fmt.Errorf("%w: account=%s ref=%q want=%q", ErrIdentityMismatch, acct.AccountID, be.Ref, acct.BackendEnvRef)
+	}
+	m.registerSecrets(be.Secrets())
+	return be, true, nil
 }
 
 // VerifyOwnership confirms accountID is admitted at expectedGen with an exact

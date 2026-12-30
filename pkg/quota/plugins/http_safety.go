@@ -214,12 +214,14 @@ func basePluginObs(req quota.ProbeRequest, now time.Time) quota.Observation {
 		AccountID:    req.Account.AccountID,
 		Provider:     req.Account.Provider,
 		Generation:   req.Account.Generation,
+		Mode:         req.Account.Mode,
 		Source:       quota.SourcePluginHTTP,
 		Scope:        quota.ScopeAccount,
 		ScopeKey:     "",
 		Availability: quota.AvailabilityError,
 		FetchedAt:    now,
 		TTL:          ttl,
+		TTLSeconds:   int64(ttl / time.Second),
 		Windows:      []quota.QuotaWindow{},
 	}
 }

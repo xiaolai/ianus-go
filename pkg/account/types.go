@@ -4,12 +4,15 @@
 package account
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/xiaolai/ianus-go/pkg/state"
@@ -48,6 +51,58 @@ const (
 	CapSingleSlotNative
 )
 
+// String returns the canonical snake_case name of c.
+func (c IsolationCapability) String() string {
+	switch c {
+	case CapDirIsolated:
+		return "dir_isolated"
+	case CapOSKeychainShared:
+		return "os_keychain_shared"
+	case CapSingleSlotNative:
+		return "single_slot_native"
+	default:
+		return fmt.Sprintf("IsolationCapability(%d)", c)
+	}
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (c IsolationCapability) MarshalText() ([]byte, error) {
+	switch c {
+	case CapDirIsolated, CapOSKeychainShared, CapSingleSlotNative:
+		return []byte(c.String()), nil
+	default:
+		return nil, fmt.Errorf("account: invalid IsolationCapability(%d)", c)
+	}
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (c *IsolationCapability) UnmarshalText(text []byte) error {
+	v, err := parseIsolationCapability(string(text))
+	if err != nil {
+		return err
+	}
+	*c = v
+	return nil
+}
+
+// UnmarshalJSON accepts both canonical JSON strings and legacy integer values 0..2.
+func (c *IsolationCapability) UnmarshalJSON(data []byte) error {
+	return unmarshalAccountEnumJSON(data, CapSingleSlotNative, parseIsolationCapability, "IsolationCapability", c)
+}
+
+func parseIsolationCapability(s string) (IsolationCapability, error) {
+	switch s {
+	case "dir_isolated":
+		return CapDirIsolated, nil
+	case "os_keychain_shared":
+		return CapOSKeychainShared, nil
+	case "single_slot_native":
+		return CapSingleSlotNative, nil
+	default:
+		return 0, fmt.Errorf("account: invalid IsolationCapability %q", s)
+	}
+}
+
 // SupportStatus reports verification status for a capability entry.
 type SupportStatus uint8
 
@@ -59,6 +114,86 @@ const (
 	// StatusUnsupported fails closed.
 	StatusUnsupported
 )
+
+// String returns the canonical snake_case name of s.
+func (s SupportStatus) String() string {
+	switch s {
+	case StatusSupported:
+		return "supported"
+	case StatusUnverifiedOffline:
+		return "unverified_offline"
+	case StatusUnsupported:
+		return "unsupported"
+	default:
+		return fmt.Sprintf("SupportStatus(%d)", s)
+	}
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (s SupportStatus) MarshalText() ([]byte, error) {
+	switch s {
+	case StatusSupported, StatusUnverifiedOffline, StatusUnsupported:
+		return []byte(s.String()), nil
+	default:
+		return nil, fmt.Errorf("account: invalid SupportStatus(%d)", s)
+	}
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (s *SupportStatus) UnmarshalText(text []byte) error {
+	v, err := parseSupportStatus(string(text))
+	if err != nil {
+		return err
+	}
+	*s = v
+	return nil
+}
+
+// UnmarshalJSON accepts both canonical JSON strings and legacy integer values 0..2.
+func (s *SupportStatus) UnmarshalJSON(data []byte) error {
+	return unmarshalAccountEnumJSON(data, StatusUnsupported, parseSupportStatus, "SupportStatus", s)
+}
+
+func parseSupportStatus(s string) (SupportStatus, error) {
+	switch s {
+	case "supported":
+		return StatusSupported, nil
+	case "unverified_offline":
+		return StatusUnverifiedOffline, nil
+	case "unsupported":
+		return StatusUnsupported, nil
+	default:
+		return 0, fmt.Errorf("account: invalid SupportStatus %q", s)
+	}
+}
+
+func unmarshalAccountEnumJSON[T ~uint8](data []byte, maxVal T, parse func(string) (T, error), typeName string, dst *T) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("account: empty %s JSON", typeName)
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return fmt.Errorf("account: invalid %s JSON string: %w", typeName, err)
+		}
+		v, err := parse(s)
+		if err != nil {
+			return err
+		}
+		*dst = v
+		return nil
+	}
+	n, err := strconv.ParseUint(string(trimmed), 10, 8)
+	if err != nil || n > uint64(maxVal) {
+		return fmt.Errorf("account: invalid %s JSON value %s", typeName, string(trimmed))
+	}
+	*dst = T(n)
+	return nil
+}
 
 // CapabilityEntry describes isolation support for a (provider, GOOS) pair.
 type CapabilityEntry struct {

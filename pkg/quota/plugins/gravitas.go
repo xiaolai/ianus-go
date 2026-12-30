@@ -60,6 +60,7 @@ func (p *GravitasAgyPlugin) Probe(ctx context.Context, req quota.ProbeRequest) (
 	for _, obs := range all {
 		if req.Account.AccountID != "" && obs.AccountID == req.Account.AccountID {
 			obs.Generation = req.Account.Generation
+			obs.Mode = req.Account.Mode
 			return obs, nil
 		}
 	}
@@ -68,6 +69,7 @@ func (p *GravitasAgyPlugin) Probe(ctx context.Context, req quota.ProbeRequest) (
 			if obs.AccountStatus != nil && obs.AccountStatus.IdentityDigest == req.Account.IdentityDigest {
 				obs.AccountID = req.Account.AccountID
 				obs.Generation = req.Account.Generation
+				obs.Mode = req.Account.Mode
 				return obs, nil
 			}
 		}
@@ -201,6 +203,7 @@ func parseGravitasAccounts(body []byte, now time.Time, ttl time.Duration, lowBP 
 			ObservedAt:    obsAt,
 			FetchedAt:     now,
 			TTL:           ttl,
+			TTLSeconds:    int64(ttl / time.Second),
 			Stale:         strings.EqualFold(strings.TrimSpace(acct.Freshness), "stale"),
 			Windows:       windows,
 			AccountStatus: status,

@@ -15,14 +15,14 @@ var capabilityMatrix = []CapabilityEntry{
 		GOOS:       "darwin",
 		Capability: CapDirIsolated,
 		Status:     StatusSupported,
-		Notes:      "--gemini-dir <abs> + mandatory relative --app-data-dir (agy 1.6.5); oauth-personal keychain usage unverified offline; native mode is single_slot_native.",
+		Notes:      "verified live: HOME+XDG isolates agy usage/login --status with zero host Keychain leak; acp uses --gemini-dir + relative --app-data-dir; native mode is single_slot_native.",
 	},
 	{
 		Provider:   ProviderGrok,
 		GOOS:       "darwin",
 		Capability: CapDirIsolated,
 		Status:     StatusSupported,
-		Notes:      "Requires both GROK_HOME and HOME isolation plus --no-leader --leader-socket <=103B (grok 2.0.31); grok.com keychain usage unverified offline; native mode is single_slot_native.",
+		Notes:      "verified live: GROK_HOME + HOME isolation with isolated & native profiles; --no-leader --leader-socket <=103B; native mode is single_slot_native.",
 	},
 	{
 		Provider:   ProviderClaude,
