@@ -414,7 +414,7 @@ func TestRedactAuthHeaderBeforeJSONDelimsAndCookieAndXAPIKey(t *testing.T) {
 func TestRedactJWTAndSessionToken(t *testing.T) {
 	const (
 		dummyJWT   = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyIsInJvbGUiOiJkZW1vIn0.dummysignaturevalue123"
-		dummyToken = "opaque-session-tok-987654"
+		dummyToken = "opaque-session-tok-987654" //nolint:gosec // G101: synthetic test canary
 	)
 	r := activity.NewRedactor()
 
