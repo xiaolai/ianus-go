@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -139,6 +140,9 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 	cb := dialect.Callbacks{
 		Sink:          busEventSink{rt: rt},
 		OnFirstOutput: rt.handleFirstOutput,
+		OnQuotaSignal: func(provider dialect.Provider, method string, raw json.RawMessage) { //nolint:contextcheck // passive telemetry worker outlives startServer ctx
+			rt.enqueuePassiveQuotaSignal(serverID, rp.Account.AccountID, account.Provider(provider), rp.Account.Generation, method, raw)
+		},
 		Approvals: dialect.ApprovalHandlerFunc(func(aCtx context.Context, req dialect.ApprovalRequest) (dialect.ApprovalDecision, error) {
 			return rt.handleApprovalRequest(aCtx, serverID, req)
 		}),

@@ -14,6 +14,7 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/dialect/codexapp"
 	"github.com/xiaolai/ianus-go/pkg/journal"
 	"github.com/xiaolai/ianus-go/pkg/proc"
+	"github.com/xiaolai/ianus-go/pkg/quota"
 	"github.com/xiaolai/ianus-go/pkg/rpc"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
@@ -52,6 +53,7 @@ type Config struct {
 	PathEnv              string
 	Registry             *dialect.Registry
 	BinaryOverrides      map[account.Provider]string
+	QuotaRunner          quota.Runner
 	SkipStartupReconcile bool
 }
 
