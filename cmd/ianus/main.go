@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -141,6 +142,10 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 			return err
 		}
 		workDir = wd
+	}
+	workDir, err = filepath.Abs(filepath.Clean(workDir))
+	if err != nil {
+		return err
 	}
 	resolvedHome, err := resolveRuntimeHome(*home)
 	if err != nil {

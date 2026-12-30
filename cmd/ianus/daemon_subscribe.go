@@ -9,6 +9,8 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/ipc"
 )
 
+type subscribeFromFn func(ctx context.Context, afterSeq int64, filter activity.Filter) ([]activity.Envelope, *activity.Subscription, error)
+
 func (h *runtimeIPCHandler) Subscribe(ctx context.Context, req ipc.SubscribeRequest) (<-chan ipc.Event, error) {
 	maxLevel := activity.LevelL2
 	if req.MaxLevel != nil {
@@ -38,71 +40,86 @@ func (h *runtimeIPCHandler) Subscribe(ctx context.Context, req ipc.SubscribeRequ
 	}
 
 	out := make(chan ipc.Event, ipc.DefaultSubscribeBuffer)
-	go func() {
-		defer close(out)
-		defer sub.Close()
+	go subscribeLoop(ctx, req.AfterSeq, filter, hist, sub, h.rt.SubscribeFrom, 100*time.Millisecond, out)
+	return out, nil
+}
 
-		lastSeq := req.AfterSeq
-		emit := func(env activity.Envelope) bool {
-			if env.Seq <= lastSeq {
-				return true
-			}
-			lastSeq = env.Seq
-			select {
-			case <-ctx.Done():
-				return false
-			case out <- mapActivityEvent(env):
-				return true
-			}
-		}
-		poll := func() bool {
-			page, pollSub, pErr := h.rt.SubscribeFrom(ctx, lastSeq, filter)
-			if pollSub != nil {
-				pollSub.Close()
-			}
-			if pErr != nil {
-				return ctx.Err() == nil
-			}
-			for _, env := range page {
-				if !emit(env) {
-					return false
-				}
-			}
+func subscribeLoop(
+	ctx context.Context,
+	afterSeq int64,
+	filter activity.Filter,
+	hist []activity.Envelope,
+	sub *activity.Subscription,
+	subscribeFrom subscribeFromFn,
+	pollInterval time.Duration,
+	out chan<- ipc.Event,
+) {
+	defer close(out)
+	defer sub.Close()
+
+	lastSeq := afterSeq
+	emit := func(env activity.Envelope) bool {
+		if env.Seq <= lastSeq {
 			return true
 		}
+		lastSeq = env.Seq
+		select {
+		case <-ctx.Done():
+			return false
+		case out <- mapActivityEvent(env):
+			return true
+		}
+	}
+	poll := func() (ok, alive bool) {
+		page, pollSub, pErr := subscribeFrom(ctx, lastSeq, filter)
+		if pollSub != nil {
+			pollSub.Close()
+		}
+		if pErr != nil {
+			return false, ctx.Err() == nil
+		}
+		for _, env := range page {
+			if !emit(env) {
+				return false, false
+			}
+		}
+		return true, true
+	}
 
-		for _, env := range hist {
+	for _, env := range hist {
+		if !emit(env) {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case env, ok := <-sub.Events():
+			if !ok {
+				return
+			}
+			if env.Seq > lastSeq+1 {
+				pOK, alive := poll()
+				if !alive {
+					return
+				}
+				if !pOK {
+					continue
+				}
+			}
 			if !emit(env) {
 				return
 			}
-		}
-
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
+		case <-ticker.C:
+			if _, alive := poll(); !alive {
 				return
-			case env, ok := <-sub.Events():
-				if !ok {
-					return
-				}
-				if env.Seq > lastSeq+1 {
-					if !poll() {
-						return
-					}
-				}
-				if !emit(env) {
-					return
-				}
-			case <-ticker.C:
-				if !poll() {
-					return
-				}
 			}
 		}
-	}()
-	return out, nil
+	}
 }
 
 func mapActivityEvent(env activity.Envelope) ipc.Event {

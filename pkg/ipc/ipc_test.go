@@ -802,3 +802,138 @@ func TestServerCloseWhileDrainingPreservesReplacementSocket(t *testing.T) {
 		t.Fatalf("Ping replacement srv2 = (%+v, %v), want OK", res, err)
 	}
 }
+
+func TestTurnRunDisconnectAndConnReuse(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) Client closes conn mid-RunTurn -> handler observes ctx.Err() != nil.
+	entered := make(chan struct{})
+	sawCancel := make(chan error, 1)
+	hCancel := &fakeTurnHandler{
+		fakeHandler: &fakeHandler{},
+		runTurnFn: func(tCtx context.Context, _ RunTurnRequest) (RunTurnResult, error) {
+			close(entered)
+			<-tCtx.Done()
+			sawCancel <- tCtx.Err()
+			return RunTurnResult{}, tCtx.Err()
+		},
+	}
+	sockCancel := shortSocketPath(t, "tr-cancel.sock")
+	startTestServer(t, ServerConfig{SocketPath: sockCancel, Handler: hCancel})
+
+	cliCancel, err := Dial(ctx, sockCancel)
+	if err != nil {
+		t.Fatalf("Dial cancel: %v", err)
+	}
+	runErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := cliCancel.RunTurn(context.Background(), RunTurnRequest{Provider: "agy", Prompt: "wait"})
+		runErrCh <- rErr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RunTurn entry")
+	}
+	if err := cliCancel.Close(); err != nil {
+		t.Fatalf("cliCancel.Close: %v", err)
+	}
+	select {
+	case err := <-sawCancel:
+		if err == nil {
+			t.Fatal("expected non-nil handler ctx.Err() after client disconnect")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RunTurn context cancellation on disconnect")
+	}
+	select {
+	case rErr := <-runErrCh:
+		if rErr == nil {
+			t.Fatal("expected client RunTurn error after Close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for client RunTurn to unblock")
+	}
+
+	// (b) Normal RunTurn completes on reused client conn -> follow-up Ping succeeds.
+	pipeEntered := make(chan struct{})
+	pipeRelease := make(chan struct{})
+	var pipeReleaseOnce sync.Once
+	t.Cleanup(func() { pipeReleaseOnce.Do(func() { close(pipeRelease) }) })
+	var turnCalls atomic.Int32
+	hReuse := &fakeTurnHandler{
+		fakeHandler: &fakeHandler{},
+		runTurnFn: func(tCtx context.Context, req RunTurnRequest) (RunTurnResult, error) {
+			if turnCalls.Add(1) == 2 {
+				close(pipeEntered)
+				select {
+				case <-pipeRelease:
+				case <-tCtx.Done():
+					return RunTurnResult{}, tCtx.Err()
+				}
+			}
+			return RunTurnResult{TurnID: "turn-ok", SessionID: "sess-1", State: "completed", Summary: req.Prompt}, nil
+		},
+	}
+	sockReuse := shortSocketPath(t, "tr-reuse.sock")
+	startTestServer(t, ServerConfig{SocketPath: sockReuse, Handler: hReuse})
+
+	cliReuse, err := Dial(ctx, sockReuse)
+	if err != nil {
+		t.Fatalf("Dial reuse: %v", err)
+	}
+	defer func() { _ = cliReuse.Close() }()
+	tr, err := cliReuse.RunTurn(ctx, RunTurnRequest{Provider: "agy", Prompt: "hello"})
+	if err != nil || tr.Summary != "hello" {
+		t.Fatalf("RunTurn reuse = (%+v, %v)", tr, err)
+	}
+	pr, err := cliReuse.Ping(ctx)
+	if err != nil || !pr.OK {
+		t.Fatalf("follow-up Ping on reused conn = (%+v, %v)", pr, err)
+	}
+
+	// (c) Pipelined Ping frame arriving mid-RunTurn must not cancel RunTurn or lose bytes.
+	rawConn, err := net.Dial("unix", sockReuse)
+	if err != nil {
+		t.Fatalf("net.Dial reuse: %v", err)
+	}
+	defer func() { _ = rawConn.Close() }()
+	params, _ := json.Marshal(RunTurnRequest{Provider: "agy", Prompt: "pipelined"})
+	if err := writeNDJSONFrame(rawConn, Request{ID: "t1", Method: MethodTurnRun, Params: params}); err != nil {
+		t.Fatalf("write pipelined turn.run: %v", err)
+	}
+	select {
+	case <-pipeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pipelined RunTurn entry")
+	}
+	if err := writeNDJSONFrame(rawConn, Request{ID: "p1", Method: MethodPing}); err != nil {
+		t.Fatalf("write pipelined ping: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	pipeReleaseOnce.Do(func() { close(pipeRelease) })
+
+	framer := NewFramer(rawConn, DefaultMaxFrameBytes, DefaultMaxJSONDepth)
+	raw1, err := framer.ReadFrame()
+	if err != nil {
+		t.Fatalf("ReadFrame turn.run: %v", err)
+	}
+	var resp1 Response
+	if err := json.Unmarshal(raw1, &resp1); err != nil {
+		t.Fatalf("unmarshal resp1: %v", err)
+	}
+	if resp1.ID != "t1" || resp1.Error != nil {
+		t.Fatalf("pipelined turn.run resp = %+v, want id=t1 ok", resp1)
+	}
+	raw2, err := framer.ReadFrame()
+	if err != nil {
+		t.Fatalf("ReadFrame ping: %v", err)
+	}
+	var resp2 Response
+	if err := json.Unmarshal(raw2, &resp2); err != nil {
+		t.Fatalf("unmarshal resp2: %v", err)
+	}
+	if resp2.ID != "p1" || resp2.Error != nil {
+		t.Fatalf("pipelined ping resp = %+v, want id=p1 ok", resp2)
+	}
+}

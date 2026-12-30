@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -737,5 +738,191 @@ func TestPreflightFailuresCreateZeroRuntimeDBAndSymlinkHint(t *testing.T) {
 		if !strings.Contains(helpText, "  "+cmd+" ") {
 			t.Fatalf("root --help missing description line for %q:\n%s", cmd, helpText)
 		}
+	}
+}
+
+func TestRunRelativeCWDAndDaemonRejectsRelative(t *testing.T) {
+	home := t.TempDir()
+	clientDir := t.TempDir()
+	cwdOut := filepath.Join(t.TempDir(), "captured.cwd")
+	sock := shortDaemonSocket(t)
+
+	fakeACP := filepath.Join(t.TempDir(), "fake-acp-pwd.sh")
+	script := `#!/bin/sh
+n=0
+sid=""
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"fake-pwd","version":"1"},"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      n=$((n + 1))
+      sid="s-$$-$n"
+      pwd > "` + cwdOut + `"
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeACP, []byte(script), 0o700); err != nil { //nolint:gosec // executable test script
+		t.Fatalf("write fake-acp-pwd: %v", err)
+	}
+
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = home
+	cfg.DBPath = filepath.Join(home, "runtime.db")
+	rt, err := runtime.Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runtime.Open: %v", err)
+	}
+	defer closeRuntime(context.Background(), rt)
+
+	dCtx, dCancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	dDone := make(chan error, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		dDone <- serveDaemon(dCtx, rt, sock, cfg.DBPath, home, state.IsolationIsolated, true, pw)
+	}()
+	if _, err := bufio.NewReader(pr).ReadString('\n'); err != nil {
+		dCancel()
+		t.Fatalf("read daemon ready line: %v", err)
+	}
+
+	// (a) Relative --cwd . from client resolves to client's absolute dir before IPC.
+	t.Chdir(clientDir)
+	var out, errBuf bytes.Buffer
+	if err := runCLI([]string{
+		"run", "--socket", sock, "--home", home,
+		"--provider", "agy", "--account", "cwd-acct",
+		"--cwd", ".", "--binary", fakeACP, "hello",
+	}, &out, &errBuf); err != nil {
+		dCancel()
+		t.Fatalf("run --cwd . failed: %v stderr=%q", err, errBuf.String())
+	}
+	gotRaw, err := os.ReadFile(cwdOut) //nolint:gosec // test temp file
+	if err != nil {
+		dCancel()
+		t.Fatalf("read captured cwd: %v", err)
+	}
+	gotCWD, err := filepath.EvalSymlinks(strings.TrimSpace(string(gotRaw)))
+	if err != nil {
+		dCancel()
+		t.Fatalf("EvalSymlinks gotCWD: %v", err)
+	}
+	wantCWD, err := filepath.EvalSymlinks(clientDir)
+	if err != nil {
+		dCancel()
+		t.Fatalf("EvalSymlinks clientDir: %v", err)
+	}
+	if gotCWD != wantCWD {
+		dCancel()
+		t.Fatalf("captured cwd = %q, want client abs dir %q", gotCWD, wantCWD)
+	}
+
+	// (b) Direct IPC RunTurn with relative cwd "sub" fails closed with ErrInvalidParams.
+	cli, err := ipc.Dial(context.Background(), sock)
+	if err != nil {
+		dCancel()
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+	_, err = cli.RunTurn(context.Background(), ipc.RunTurnRequest{
+		Provider: "agy",
+		CWD:      "sub",
+		Prompt:   "hello",
+	})
+	var rpcErr *ipc.RPCError
+	if !errors.As(err, &rpcErr) || !strings.Contains(rpcErr.Message, ipc.ErrInvalidParams.Error()) || !strings.Contains(rpcErr.Message, "cwd must be absolute") {
+		dCancel()
+		t.Fatalf("direct IPC relative cwd err = %v, want %q and 'cwd must be absolute'", err, ipc.ErrInvalidParams.Error())
+	}
+	h := &runtimeIPCHandler{rt: rt, defaultMode: state.IsolationIsolated}
+	if _, err := h.RunTurn(context.Background(), ipc.RunTurnRequest{Provider: "agy", CWD: "sub", Prompt: "hello"}); !errors.Is(err, ipc.ErrInvalidParams) {
+		dCancel()
+		t.Fatalf("handler relative cwd err = %v, want ErrInvalidParams", err)
+	}
+
+	_ = cli.Close()
+	dCancel()
+	if err := <-dDone; err != nil {
+		t.Fatalf("serveDaemon: %v", err)
+	}
+}
+
+func TestSubscribeLoopHoldsCursorOnPollError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	bus := activity.NewBus(activity.BusConfig{})
+	defer bus.Close()
+	filter := activity.FilterAll()
+	sub := bus.Subscribe(filter, 16)
+	bus.Publish(activity.Envelope{Seq: 102, Kind: "note", Redacted: true})
+
+	var calls atomic.Int32
+	var gotAfter [2]atomic.Int64
+	fakeSubFrom := func(_ context.Context, afterSeq int64, _ activity.Filter) ([]activity.Envelope, *activity.Subscription, error) {
+		n := calls.Add(1)
+		if n <= 2 {
+			gotAfter[n-1].Store(afterSeq)
+		}
+		if n == 1 {
+			return nil, nil, errors.New("transient poll error")
+		}
+		if n == 2 {
+			return []activity.Envelope{
+				{Seq: 101, Kind: "note", Redacted: true},
+				{Seq: 102, Kind: "note", Redacted: true},
+			}, nil, nil
+		}
+		return nil, nil, nil
+	}
+
+	out := make(chan ipc.Event, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		subscribeLoop(ctx, 100, filter, nil, sub, fakeSubFrom, 25*time.Millisecond, out)
+	}()
+
+	var gotSeqs []int64
+	timeout := time.After(2 * time.Second)
+	for len(gotSeqs) < 2 {
+		select {
+		case ev, ok := <-out:
+			if !ok {
+				t.Fatalf("out closed early after %v", gotSeqs)
+			}
+			gotSeqs = append(gotSeqs, ev.Seq)
+		case <-timeout:
+			t.Fatalf("timed out waiting for seqs 101,102; got %v (calls=%d)", gotSeqs, calls.Load())
+		}
+	}
+	cancel()
+	<-done
+
+	if len(gotSeqs) != 2 || gotSeqs[0] != 101 || gotSeqs[1] != 102 {
+		t.Fatalf("got seqs %v, want [101 102]", gotSeqs)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected >= 2 poll calls, got %d", calls.Load())
+	}
+	if gotAfter[0].Load() != 100 || gotAfter[1].Load() != 100 {
+		t.Fatalf("poll cursor advanced on error: afterSeq=[%d %d], want [100 100]", gotAfter[0].Load(), gotAfter[1].Load())
+	}
+	for ev := range out {
+		t.Fatalf("unexpected extra event after cancel: %+v", ev)
 	}
 }
