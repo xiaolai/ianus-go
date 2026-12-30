@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -206,5 +208,64 @@ func TestClaudeACPDialectReusesACPAndStampsDialectID(t *testing.T) {
 	}
 	if !sawDelta {
 		t.Fatal("expected KindMessageDelta over claude-acp-v1")
+	}
+}
+
+func TestMiseShimEnvPreservedInIsolatedLaunchPlans(t *testing.T) {
+	tmp := t.TempDir()
+	miseData := filepath.Join(tmp, "mise")
+	shimsDir := filepath.Join(miseData, "shims")
+	if err := os.MkdirAll(shimsDir, 0o700); err != nil {
+		t.Fatalf("mkdir shims: %v", err)
+	}
+	fakeMise := filepath.Join(tmp, "mise-bin")
+	if err := os.WriteFile(fakeMise, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // G306: test helper executable
+		t.Fatalf("write fake mise: %v", err)
+	}
+	gemShim := filepath.Join(shimsDir, "gemini")
+	if err := os.Symlink(fakeMise, gemShim); err != nil {
+		t.Fatalf("symlink gemini shim: %v", err)
+	}
+	claudeShim := filepath.Join(shimsDir, "claude-agent-acp")
+	if err := os.Symlink(fakeMise, claudeShim); err != nil {
+		t.Fatalf("symlink claude-agent-acp shim: %v", err)
+	}
+
+	t.Setenv("MISE_DATA_DIR", "")
+	t.Setenv("MISE_CONFIG_DIR", filepath.Join(tmp, "host-mise-cfg"))
+	t.Setenv("MISE_STATE_DIR", filepath.Join(tmp, "host-mise-state"))
+	t.Setenv("MISE_CACHE_DIR", filepath.Join(tmp, "host-mise-cache"))
+
+	gemPlan, err := acp.NewGemini().BuildLaunchPlan(dialect.Profile{
+		Provider:   dialect.ProviderGemini,
+		Mode:       state.IsolationIsolated,
+		VendorHome: filepath.Join(tmp, "gem_home"),
+		HomeDir:    filepath.Join(tmp, "iso_home"),
+		Env:        []string{"HOME=" + filepath.Join(tmp, "iso_home"), "GEMINI_CLI_HOME=" + filepath.Join(tmp, "gem_home")},
+	}, dialect.LaunchOptions{BinaryPath: gemShim})
+	if err != nil {
+		t.Fatalf("gemini BuildLaunchPlan: %v", err)
+	}
+	if !slices.Contains(gemPlan.Env, "MISE_DATA_DIR="+miseData) ||
+		!slices.Contains(gemPlan.Env, "MISE_CONFIG_DIR="+filepath.Join(tmp, "host-mise-cfg")) ||
+		!slices.Contains(gemPlan.Env, "MISE_STATE_DIR="+filepath.Join(tmp, "host-mise-state")) {
+		t.Fatalf("gemini isolated plan missing MISE_* env preservation: %v", gemPlan.Env)
+	}
+
+	claudePlan, err := acp.NewClaudeACPDialect().BuildLaunchPlan(dialect.Profile{
+		Provider:   dialect.ProviderClaude,
+		Mode:       state.IsolationIsolated,
+		VendorHome: filepath.Join(tmp, "claude_cfg"),
+		HomeDir:    filepath.Join(tmp, "iso_home"),
+		Env:        []string{"HOME=" + filepath.Join(tmp, "iso_home"), "CLAUDE_CONFIG_DIR=" + filepath.Join(tmp, "claude_cfg"), "PATH=" + shimsDir + ":/usr/bin"},
+	}, dialect.LaunchOptions{})
+	if err != nil {
+		t.Fatalf("claude-acp BuildLaunchPlan: %v", err)
+	}
+	if !slices.Contains(claudePlan.Env, "MISE_DATA_DIR="+miseData) {
+		t.Fatalf("claude-acp isolated plan missing MISE_DATA_DIR via PATH lookup: %v", claudePlan.Env)
+	}
+	if claudePlan.Binary != "claude-agent-acp" || len(claudePlan.Args) != 0 {
+		t.Fatalf("unexpected claude-acp plan binary/args: %+v", claudePlan)
 	}
 }

@@ -4,16 +4,31 @@
   "result": {
     "protocolVersion": 1,
     "agentCapabilities": {
+      "_meta": {
+        "claudeCode": {
+          "promptQueueing": true
+        }
+      },
+      "promptCapabilities": {
+        "image": true,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true
+      },
       "loadSession": true,
       "sessionCapabilities": {
+        "fork": {},
+        "list": {},
         "resume": {},
-        "close": {},
-        "list": {}
+        "close": {}
       }
     },
     "agentInfo": {
-      "name": "claude-agent-acp",
-      "version": "0.1.0"
+      "name": "@zed-industries/claude-agent-acp",
+      "title": "Claude Agent",
+      "version": "0.23.1"
     },
     "authMethods": []
   }

@@ -47,6 +47,7 @@ type WireSpec struct {
 	Dialect         dialect.DialectID
 	Binary          string
 	VersionArgs     []string
+	VersionInput    string
 	ExpectedVersion string
 	RequiredFields  []string
 	ExpectedValues  map[string]string
@@ -109,10 +110,6 @@ func CheckWire(ctx context.Context, opts WireCheckOptions) DriftReport {
 	if opts.Clock != nil {
 		now = opts.Clock().UTC()
 	}
-	runner := opts.Runner
-	if runner == nil {
-		runner = defaultWireRunner
-	}
 
 	specs := DefaultWireSpecs()
 	if len(opts.Targets) > 0 {
@@ -127,7 +124,7 @@ func CheckWire(ctx context.Context, opts WireCheckOptions) DriftReport {
 
 	entries := make([]WireDriftEntry, 0, len(specs))
 	for _, spec := range specs {
-		entries = append(entries, checkOneWireSpec(ctx, spec, opts, timeout, runner))
+		entries = append(entries, checkOneWireSpec(ctx, spec, opts, timeout, opts.Runner))
 	}
 	return DriftReport{
 		CheckedAt:   now,
@@ -201,7 +198,13 @@ func checkOneWireSpec(
 	entry.BinaryPath = binPath
 
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
-	stdout, stderr, runErr := runner(cmdCtx, binPath, spec.VersionArgs)
+	var stdout, stderr string
+	var runErr error
+	if runner != nil {
+		stdout, stderr, runErr = runner(cmdCtx, binPath, spec.VersionArgs)
+	} else {
+		stdout, stderr, runErr = defaultWireRunnerWithInput(cmdCtx, binPath, spec.VersionArgs, spec.VersionInput)
+	}
 	timedOut := errors.Is(cmdCtx.Err(), context.DeadlineExceeded)
 	canceled := errors.Is(cmdCtx.Err(), context.Canceled)
 	cancel()
@@ -338,6 +341,21 @@ func scalarString(v any) (string, bool) {
 }
 
 func extractWireVersion(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "{") {
+		var env struct {
+			Result struct {
+				AgentInfo struct {
+					Version string `json:"version"`
+				} `json:"agentInfo"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(trimmed), &env) == nil && env.Result.AgentInfo.Version != "" {
+			if m := wireSemverRe.FindStringSubmatch(env.Result.AgentInfo.Version); len(m) >= 2 {
+				return m[1]
+			}
+		}
+	}
 	m := wireSemverRe.FindStringSubmatch(text)
 	if len(m) < 2 {
 		return ""
@@ -362,9 +380,12 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func defaultWireRunner(ctx context.Context, binary string, args []string) (string, string, error) {
-	cmd := exec.CommandContext(ctx, binary, args...) //nolint:gosec // G204: read-only --version check of fixed or caller-overridden binary
+func defaultWireRunnerWithInput(ctx context.Context, binary string, args []string, stdin string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, binary, args...) //nolint:gosec // G204: read-only version/initialize probe of fixed or caller-overridden binary
 	cmd.Env = account.ScrubNativeEnv(os.Environ())
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	cmd.WaitDelay = 500 * time.Millisecond
 	stdout := &cappedBuffer{limit: maxWireOutputBytes}
 	stderr := &cappedBuffer{limit: maxWireOutputBytes}

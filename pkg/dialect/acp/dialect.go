@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/xiaolai/ianus-go/pkg/dialect"
@@ -87,7 +89,7 @@ func (d *Dialect) Capabilities() dialect.Capabilities {
 			Interrupt:   true,
 			Streaming:   true,
 			Usage:       true,
-			AuthMethods: []string{"oauth-personal", "gemini-api-key"},
+			AuthMethods: []string{"oauth-personal", "gemini-api-key", "vertex-ai", "gateway"},
 		}
 	case dialect.ProviderClaude:
 		if d.ID() == dialect.DialectClaudeACP {
@@ -200,6 +202,7 @@ func buildGrokLaunchPlan(profile dialect.Profile, opts dialect.LaunchOptions) (d
 }
 
 func buildGeminiLaunchPlan(profile dialect.Profile, opts dialect.LaunchOptions) (dialect.LaunchPlan, error) {
+	bin := dialect.ResolveBinary(opts.BinaryPath, "gemini")
 	env := dialect.CopyEnv(profile.Env)
 	if profile.Mode == state.IsolationIsolated {
 		hasGeminiHome := envHasNonEmpty(env, "GEMINI_CLI_HOME") || strings.TrimSpace(profile.VendorHome) != ""
@@ -213,6 +216,7 @@ func buildGeminiLaunchPlan(profile dialect.Profile, opts dialect.LaunchOptions) 
 		if !envHasNonEmpty(env, "HOME") && strings.TrimSpace(profile.HomeDir) != "" {
 			env = append(env, "HOME="+profile.HomeDir)
 		}
+		env = preserveMiseEnvIfShim(bin, env)
 	}
 	args := []string{"--acp"}
 	if opts.Model != "" {
@@ -220,7 +224,7 @@ func buildGeminiLaunchPlan(profile dialect.Profile, opts dialect.LaunchOptions) 
 	}
 	args = append(args, opts.ExtraFlags...)
 	return dialect.LaunchPlan{
-		Binary: dialect.ResolveBinary(opts.BinaryPath, "gemini"),
+		Binary: bin,
 		Args:   args,
 		Env:    env,
 		Dir:    opts.CWD,
@@ -252,6 +256,98 @@ func envHasNonEmpty(env []string, key string) bool {
 		}
 	}
 	return false
+}
+
+// preserveMiseEnvIfShim keeps mise shims functional under isolated HOME/XDG_*
+// by pinning host MISE_{DATA,CONFIG,STATE,CACHE}_DIR when bin resolves to a mise shim.
+func preserveMiseEnvIfShim(bin string, env []string) []string {
+	absBin := resolveBinOnPath(bin, env)
+	if absBin == "" || !isMiseShimPath(absBin) {
+		return env
+	}
+	miseData := strings.TrimSpace(os.Getenv("MISE_DATA_DIR"))
+	if miseData == "" {
+		miseData = filepath.Dir(filepath.Dir(absBin))
+	}
+	hostHome, _ := os.UserHomeDir()
+	env = setEnvIfMissing(env, "MISE_DATA_DIR", miseData)
+	if cfg := resolveHostMiseDir("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", hostHome, ".config"); cfg != "" {
+		env = setEnvIfMissing(env, "MISE_CONFIG_DIR", cfg)
+	}
+	if st := resolveHostMiseDir("MISE_STATE_DIR", "XDG_STATE_HOME", hostHome, filepath.Join(".local", "state")); st != "" {
+		env = setEnvIfMissing(env, "MISE_STATE_DIR", st)
+	}
+	if cache := resolveHostMiseCacheDir(hostHome); cache != "" {
+		env = setEnvIfMissing(env, "MISE_CACHE_DIR", cache)
+	}
+	return env
+}
+
+func resolveBinOnPath(bin string, env []string) string {
+	if bin == "" {
+		return ""
+	}
+	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
+		return bin
+	}
+	pathVal := os.Getenv("PATH")
+	for _, entry := range env {
+		if v, ok := strings.CutPrefix(entry, "PATH="); ok && strings.TrimSpace(v) != "" {
+			pathVal = v
+			break
+		}
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(filepath.Clean(dir), filepath.Base(bin))
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 { //nolint:gosec // G703: PATH lookup for configured executable name
+			return cand
+		}
+	}
+	return ""
+}
+
+func isMiseShimPath(absBin string) bool {
+	if link, err := os.Readlink(absBin); err == nil && filepath.Base(link) == "mise" {
+		return true
+	}
+	dir := filepath.Dir(absBin)
+	return filepath.Base(dir) == "shims" && filepath.Base(filepath.Dir(dir)) == "mise"
+}
+
+func resolveHostMiseDir(miseEnv, xdgEnv, hostHome, fallbackRel string) string {
+	if v := strings.TrimSpace(os.Getenv(miseEnv)); v != "" {
+		return v
+	}
+	if base := strings.TrimSpace(os.Getenv(xdgEnv)); base != "" {
+		return filepath.Join(base, "mise")
+	}
+	if hostHome == "" {
+		return ""
+	}
+	return filepath.Join(hostHome, fallbackRel, "mise")
+}
+
+func resolveHostMiseCacheDir(hostHome string) string {
+	if v := strings.TrimSpace(os.Getenv("MISE_CACHE_DIR")); v != "" {
+		return v
+	}
+	if runtime.GOOS == "darwin" && hostHome != "" {
+		macCache := filepath.Join(hostHome, "Library", "Caches", "mise")
+		if _, err := os.Stat(macCache); err == nil {
+			return macCache
+		}
+	}
+	return resolveHostMiseDir("MISE_CACHE_DIR", "XDG_CACHE_HOME", hostHome, ".cache")
+}
+
+func setEnvIfMissing(env []string, key, val string) []string {
+	if val == "" || envHasNonEmpty(env, key) {
+		return env
+	}
+	return append(env, key+"="+val)
 }
 
 // Attach binds an ACP Client to tr using rpc.Conn in StrictJSONRPC2 mode.

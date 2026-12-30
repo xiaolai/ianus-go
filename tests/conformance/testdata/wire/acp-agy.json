@@ -19,16 +19,37 @@
         "additionalDirectories": {},
         "fork": {}
       },
+      "session_capabilities": {
+        "resume": {},
+        "close": {},
+        "load": {},
+        "list": {},
+        "additionalDirectories": {},
+        "fork": {}
+      },
       "mcpCapabilities": {
+        "http": true
+      },
+      "mcp_capabilities": {
         "http": true
       },
       "auth": {
         "logout": {}
+      },
+      "_meta": {
+        "antigravity": {
+          "tier": true,
+          "systemPrompt": {
+            "append": true
+          },
+          "autoReview": true,
+          "turnUsage": true
+        }
       }
     },
     "agentInfo": {
       "name": "Antigravity ACP Server",
-      "version": "1.6.5"
+      "version": "1.6.6"
     },
     "authMethods": [
       {
@@ -44,7 +65,7 @@
       {
         "id": "agent-platform",
         "name": "Gemini Enterprise Agent Platform",
-        "description": "Use Gemini Enterprise Agent Platform"
+        "description": "Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"
       }
     ]
   }

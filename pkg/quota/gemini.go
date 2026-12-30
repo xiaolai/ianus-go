@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/state"
@@ -41,6 +43,7 @@ func (p *Prober) probeGemini(ctx context.Context, req ProbeRequest) Observation 
 			}
 			env = setEnv(env, "GEMINI_CLI_HOME", geminiHome)
 		}
+		env = preserveGeminiMiseEnv(bin, env)
 	}
 
 	res, err := p.runner().Run(ctx, RunSpec{
@@ -64,4 +67,66 @@ func (p *Prober) probeGemini(ctx context.Context, req ProbeRequest) Observation 
 	}
 
 	return p.errObservation(req, SourceCLIJSON, AvailabilityUnsupported, errors.New("gemini CLI does not expose read-only quota telemetry"))
+}
+
+func preserveGeminiMiseEnv(bin string, env []string) []string {
+	absBin := bin
+	if !filepath.IsAbs(absBin) {
+		if found, err := exec.LookPath(bin); err == nil {
+			absBin = found
+		}
+	}
+	link, linkErr := os.Readlink(absBin)
+	dir := filepath.Dir(absBin)
+	isMise := (linkErr == nil && filepath.Base(link) == "mise") ||
+		(filepath.Base(dir) == "shims" && filepath.Base(filepath.Dir(dir)) == "mise")
+	if !isMise {
+		return env
+	}
+	hostHome, _ := os.UserHomeDir()
+	setIfUnset := func(k, v string) {
+		if v == "" {
+			return
+		}
+		if cur, ok := getEnv(env, k); !ok || strings.TrimSpace(cur) == "" {
+			env = setEnv(env, k, v)
+		}
+	}
+	dataDir := strings.TrimSpace(os.Getenv("MISE_DATA_DIR"))
+	if dataDir == "" {
+		dataDir = filepath.Dir(dir)
+	}
+	setIfUnset("MISE_DATA_DIR", dataDir)
+	for _, pair := range [][3]string{
+		{"MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config"},
+		{"MISE_STATE_DIR", "XDG_STATE_HOME", filepath.Join(".local", "state")},
+	} {
+		val := strings.TrimSpace(os.Getenv(pair[0]))
+		if val == "" {
+			if base := strings.TrimSpace(os.Getenv(pair[1])); base != "" {
+				val = filepath.Join(base, "mise")
+			} else if hostHome != "" {
+				val = filepath.Join(hostHome, pair[2], "mise")
+			}
+		}
+		setIfUnset(pair[0], val)
+	}
+	cacheDir := strings.TrimSpace(os.Getenv("MISE_CACHE_DIR"))
+	if cacheDir == "" && hostHome != "" {
+		if runtime.GOOS == "darwin" {
+			macCache := filepath.Join(hostHome, "Library", "Caches", "mise")
+			if _, err := os.Stat(macCache); err == nil {
+				cacheDir = macCache
+			}
+		}
+		if cacheDir == "" {
+			if base := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); base != "" {
+				cacheDir = filepath.Join(base, "mise")
+			} else {
+				cacheDir = filepath.Join(hostHome, ".cache", "mise")
+			}
+		}
+	}
+	setIfUnset("MISE_CACHE_DIR", cacheDir)
+	return env
 }
