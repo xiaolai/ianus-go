@@ -117,7 +117,7 @@ func (rt *Runtime) deepSeekPluginForAccount(acct account.Account, env []string) 
 		return nil, false
 	}
 	u, err := url.Parse(baseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return nil, false
 	}
 	if !isDeepSeekHost(u.Hostname()) {

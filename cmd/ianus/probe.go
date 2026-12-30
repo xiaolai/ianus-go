@@ -97,6 +97,17 @@ func cmdProbeWithRunner(ctx context.Context, args []string, runner quota.Runner,
 	if *cached && strings.TrimSpace(*acctID) == "" && filterMode != nil && *filterMode == state.IsolationNative {
 		return &exitCodeError{code: 2, err: fmt.Errorf("cannot combine --cached with --mode native without --account")}
 	}
+	if *gravitasFlag {
+		if strings.TrimSpace(*acctID) != "" {
+			return &exitCodeError{code: 2, err: fmt.Errorf("cannot combine --gravitas with --account")}
+		}
+		if filterMode != nil && *filterMode == state.IsolationIsolated {
+			return &exitCodeError{code: 2, err: fmt.Errorf("cannot combine --gravitas with --mode isolated")}
+		}
+		if filterProvider != "" && filterProvider != account.ProviderAgy {
+			return &exitCodeError{code: 2, err: fmt.Errorf("cannot combine --gravitas with --provider %s (expected agy)", filterProvider)}
+		}
+	}
 
 	opts := runtime.ProbeOptions{
 		Timeout:       timeout,

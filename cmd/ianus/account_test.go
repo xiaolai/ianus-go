@@ -345,6 +345,19 @@ func TestProbeGravitasLoopbackAndValidation(t *testing.T) {
 		t.Fatalf("expected honest unreachable gravitas obs, got %s", stdout.String())
 	}
 
+	for _, badArgs := range [][]string{
+		{"--gravitas", "--account", "acct-1"},
+		{"--gravitas", "--mode", "isolated"},
+		{"--gravitas", "--provider", "codex"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		err := cmdProbeWithRunner(ctx, badArgs, nil, &stdout, &stderr)
+		if !errors.As(err, &ec) || ec.code != 2 {
+			t.Fatalf("badArgs %v expected exitCodeError(2), got %v", badArgs, err)
+		}
+	}
+
 	// Keep runtime import used for version sanity.
 	if runtime.Version != "0.2.0" {
 		t.Fatalf("runtime.Version = %q, want 0.2.0", runtime.Version)

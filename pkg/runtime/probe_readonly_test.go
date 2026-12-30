@@ -16,6 +16,7 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/journal"
 	"github.com/xiaolai/ianus-go/pkg/quota"
+	"github.com/xiaolai/ianus-go/pkg/quota/model"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
 
@@ -229,6 +230,30 @@ func TestProbeAccountDeepSeekAutoWire(t *testing.T) {
 	}
 	if dsHits != 2 {
 		t.Fatalf("non-DeepSeek host triggered DeepSeek plugin: hits=%d", dsHits)
+	}
+
+	// 3b. Plaintext http://api.deepseek.com MUST NOT trigger bearer-token auto-wire.
+	if _, err := rt.RegisterAccount(ctx, RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "claude-ds-http", Provider: account.ProviderClaude, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn,
+		},
+		BackendEnv: &account.BackendEnv{
+			Ref: "ds-http", BaseURL: "http://api.deepseek.com/anthropic", AuthToken: dsKey,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.ProbeAccount(ctx, "claude-ds-http", ProbeOptions{NoPersist: true}); err != nil {
+		t.Fatal(err)
+	}
+	if dsHits != 2 {
+		t.Fatalf("plaintext http:// DeepSeek unexpectedly triggered auto-wire: hits=%d", dsHits)
+	}
+
+	// Legacy v0.1.0 numeric WindowStatus values in windows_json must decode without loss.
+	legacyWins := decodeWindowsJSON([]byte(`[{"id":"7d","label":"7d","remaining_pct":0,"used_pct":100,"status":3},{"id":"5h","label":"5h","remaining_pct":10,"used_pct":90,"status":2}]`))
+	if len(legacyWins) != 2 || legacyWins[0].Status != model.WindowExhausted || legacyWins[1].Status != model.WindowLow {
+		t.Fatalf("legacy numeric WindowStatus decode failed: %+v", legacyWins)
 	}
 
 	// 4. HTTP 401 marks AuthExpired and scrubs the key.

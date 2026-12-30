@@ -90,7 +90,7 @@ func probeGravitasAccounts(ctx context.Context, opts gravitasProbeOptions) ([]qu
 		if items[i].TTLSeconds <= 0 && items[i].TTL > 0 {
 			items[i].TTLSeconds = int64(items[i].TTL / time.Second)
 		}
-		modes[items[i].AccountID] = "gravitas"
+		modes[items[i].AccountID] = state.IsolationIsolated.String()
 	}
 	return items, modes
 }

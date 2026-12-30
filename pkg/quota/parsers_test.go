@@ -1,6 +1,7 @@
 package quota_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -422,3 +423,40 @@ func TestParseClaudeAuthUsageAndProfile(t *testing.T) {
 }
 
 type accountStatusAlias = quota.AccountStatusSnapshot
+
+func TestParseAgyLoginStatusAndModelsPlaintext(t *testing.T) {
+	st, err := quota.ParseAgyLoginStatus([]byte("Signed in as alice@example.com (Google OAuth).\n"))
+	if err != nil {
+		t.Fatalf("ParseAgyLoginStatus plaintext err: %v", err)
+	}
+	if st.AuthState != state.AuthLoggedIn {
+		t.Fatalf("AuthState = %v, want logged_in", st.AuthState)
+	}
+	wantDigest := account.IdentityDigest(account.ProviderAgy, "alice@example.com")
+	if st.IdentityDigest != wantDigest {
+		t.Fatalf("IdentityDigest = %q, want %q", st.IdentityDigest, wantDigest)
+	}
+	if st.AuthMethod == nil || *st.AuthMethod != "Google OAuth" {
+		t.Fatalf("AuthMethod = %v, want Google OAuth", st.AuthMethod)
+	}
+	if raw, _ := json.Marshal(st); strings.Contains(string(raw), "alice@example.com") {
+		t.Fatalf("raw email leaked: %s", raw)
+	}
+
+	out, err := quota.ParseAgyLoginStatus([]byte("Error: not signed in; run 'agy login' to sign in\n"))
+	if err != nil || out.AuthState != state.AuthLoggedOut {
+		t.Fatalf("signed-out plaintext = (%+v, %v)", out, err)
+	}
+
+	if _, err := quota.ParseAgyLoginStatus([]byte("garbled status")); err == nil {
+		t.Fatal("expected error on unrecognized plaintext")
+	}
+
+	models, err := quota.ParseAgyModels([]byte("Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\nclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n"))
+	if err != nil {
+		t.Fatalf("ParseAgyModels TSV err: %v", err)
+	}
+	if len(models) != 2 || models[0].ID != "gemini-4-neon-high" || models[0].DisplayName != "Gemini Neon (High)" || models[1].ID != "claude-sonnet-5-5-high" {
+		t.Fatalf("unexpected TSV models: %+v", models)
+	}
+}

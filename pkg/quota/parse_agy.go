@@ -1,12 +1,18 @@
 package quota
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/state"
+)
+
+var (
+	agySignedInLineRe = regexp.MustCompile(`(?i)signed\s+in\s+as\s+([^\s()<>]+@[^\s()<>]+)(?:\s*\(([^)]+)\))?`)
 )
 
 // ParseAgyUsage parses `agy usage --json` output (command.data.groups[].buckets[]).
@@ -112,9 +118,34 @@ func slugifyToken(s string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-// ParseAgyLoginStatus parses read-only agy login status JSON.
+// ParseAgyLoginStatus parses read-only `agy login --status` output in either
+// JSON or `agy 1.6.5` plaintext format ("Signed in as <email> (<method>).").
 // Raw emails are hashed via account.IdentityDigest and discarded immediately.
 func ParseAgyLoginStatus(raw []byte) (*AccountStatusSnapshot, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("quota: decode agy login status: empty output")
+	}
+	if trimmed[0] != '{' {
+		text := string(trimmed)
+		if m := agySignedInLineRe.FindStringSubmatch(text); len(m) >= 2 {
+			email := strings.TrimSpace(m[1])
+			status := &AccountStatusSnapshot{
+				AuthState:      state.AuthLoggedIn,
+				IdentityDigest: account.IdentityDigest(account.ProviderAgy, email),
+			}
+			if len(m) >= 3 {
+				if method := strings.TrimSpace(m[2]); method != "" {
+					status.AuthMethod = &method
+				}
+			}
+			return status, nil
+		}
+		if isAgySignedOut(text) {
+			return &AccountStatusSnapshot{AuthState: state.AuthLoggedOut}, nil
+		}
+		return nil, fmt.Errorf("quota: decode agy login status: unrecognized plaintext format")
+	}
 	var payload struct {
 		LoggedIn        json.RawMessage `json:"loggedIn"`
 		LoggedInSnake   json.RawMessage `json:"logged_in"`
@@ -152,9 +183,37 @@ func ParseAgyLoginStatus(raw []byte) (*AccountStatusSnapshot, error) {
 	return status, nil
 }
 
-// ParseAgyModels parses agy model catalog JSON ({models:[...]}, {data:[...]},
-// or {command:{data:{models:[...]}}}).
+// ParseAgyModels parses `agy models` output in either JSON
+// ({models:[...]}, {data:[...]}, or {command:{data:{models:[...]}}}) or
+// `agy 1.6.5` tab-separated plaintext lines ("<id>\t<display name>").
 func ParseAgyModels(raw []byte) ([]ModelInfo, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return []ModelInfo{}, nil
+	}
+	if trimmed[0] != '{' && trimmed[0] != '[' {
+		var out []ModelInfo
+		for _, line := range strings.Split(string(trimmed), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || !strings.Contains(line, "\t") {
+				continue
+			}
+			id, display, _ := strings.Cut(line, "\t")
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			out = append(out, ModelInfo{
+				ID:          id,
+				DisplayName: strings.TrimSpace(display),
+				Provider:    string(account.ProviderAgy),
+			})
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("quota: decode agy models: no model rows found")
+		}
+		return out, nil
+	}
 	var env struct {
 		Models  []agyModelWire `json:"models"`
 		Data    []agyModelWire `json:"data"`

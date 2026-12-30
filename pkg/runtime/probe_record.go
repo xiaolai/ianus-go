@@ -82,10 +82,7 @@ func (rt *Runtime) buildProbeRecordAndObs(
 	if !obsOK && sameGenPrev && next.HasSnapshot {
 		if len(existing.WindowsJSON) > 0 {
 			windowsJSON = append([]byte(nil), existing.WindowsJSON...)
-			var prevWins []quota.QuotaWindow
-			if json.Unmarshal(windowsJSON, &prevWins) == nil {
-				merged.Windows = prevWins
-			}
+			merged.Windows = decodeWindowsJSON(windowsJSON)
 		}
 		if existing.BalanceJSON != nil && merged.Balance == nil {
 			balanceJSON = append([]byte(nil), existing.BalanceJSON...)
@@ -157,14 +154,50 @@ func (rt *Runtime) buildProbeActivities(acct account.Account, obs quota.Observat
 	return acts
 }
 
-func (rt *Runtime) observationFromRecord(rec journal.AccountProbeRecord, provider account.Provider, mode state.IsolationMode, stale bool) quota.Observation {
-	wins := []quota.QuotaWindow{}
-	if len(rec.WindowsJSON) > 0 {
-		_ = json.Unmarshal(rec.WindowsJSON, &wins)
-		if wins == nil {
-			wins = []quota.QuotaWindow{}
+func decodeWindowsJSON(raw []byte) []quota.QuotaWindow {
+	if len(raw) == 0 {
+		return []quota.QuotaWindow{}
+	}
+	var rawWins []struct {
+		ID            string          `json:"id"`
+		Label         string          `json:"label"`
+		WindowSeconds *int64          `json:"window_seconds,omitempty"`
+		RemainingPct  *float64        `json:"remaining_pct"`
+		UsedPct       *float64        `json:"used_pct"`
+		Status        json.RawMessage `json:"status"`
+		ResetsAt      *time.Time      `json:"resets_at,omitempty"`
+		ResetText     *string         `json:"reset_text,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &rawWins); err != nil {
+		return []quota.QuotaWindow{}
+	}
+	wins := make([]quota.QuotaWindow, len(rawWins))
+	for i, rw := range rawWins {
+		var st model.WindowStatus
+		if len(rw.Status) > 0 {
+			if err := json.Unmarshal(rw.Status, &st); err != nil {
+				var legacy uint8
+				if iErr := json.Unmarshal(rw.Status, &legacy); iErr == nil && legacy <= uint8(model.WindowExhausted) {
+					st = model.WindowStatus(legacy)
+				}
+			}
+		}
+		wins[i] = quota.QuotaWindow{
+			ID:            rw.ID,
+			Label:         rw.Label,
+			WindowSeconds: rw.WindowSeconds,
+			RemainingPct:  rw.RemainingPct,
+			UsedPct:       rw.UsedPct,
+			Status:        st,
+			ResetsAt:      rw.ResetsAt,
+			ResetText:     rw.ResetText,
 		}
 	}
+	return wins
+}
+
+func (rt *Runtime) observationFromRecord(rec journal.AccountProbeRecord, provider account.Provider, mode state.IsolationMode, stale bool) quota.Observation {
+	wins := decodeWindowsJSON(rec.WindowsJSON)
 	var bal *quota.BalanceSnapshot
 	if len(rec.BalanceJSON) > 0 {
 		var b quota.BalanceSnapshot
