@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -28,7 +29,10 @@ type activePrompt struct {
 	abandoned      bool
 	done           bool
 	wireDone       bool
-	started        chan struct{}
+	cleanedUp      bool
+	sent           chan struct{}
+	sentOnce       sync.Once
+	wireDoneCh     chan struct{}
 	approvalCtx    context.Context
 	cancelApproval context.CancelFunc
 	summary        strings.Builder
@@ -118,7 +122,8 @@ func (c *Client) registerPrompt(req dialect.StartTurnRequest) (*activePrompt, er
 	ap := &activePrompt{
 		sessionID:      req.SessionID,
 		turnID:         req.TurnID,
-		started:        make(chan struct{}),
+		sent:           make(chan struct{}),
+		wireDoneCh:     make(chan struct{}),
 		approvalCtx:    approvalCtx,
 		cancelApproval: cancelApproval,
 	}
@@ -146,9 +151,26 @@ func (c *Client) launchPrompt(req dialect.StartTurnRequest, ap *activePrompt, re
 	return nil
 }
 
+func (c *Client) markPromptSent(raw json.RawMessage) {
+	var frame struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(raw, &frame) != nil || frame.Method != "session/prompt" || frame.Params.SessionID == "" {
+		return
+	}
+	c.mu.Lock()
+	ap := c.activePrompts[frame.Params.SessionID]
+	c.mu.Unlock()
+	if ap != nil {
+		ap.sentOnce.Do(func() { close(ap.sent) })
+	}
+}
+
 func (c *Client) runPromptCall(req dialect.StartTurnRequest, ap *activePrompt, resCh chan<- promptCallResult) {
 	defer c.wg.Done()
-	close(ap.started)
 	var resp promptResponse
 	err := c.conn.Call(c.ctx, "session/prompt", promptParams{
 		SessionID: req.NativeID,
@@ -157,35 +179,53 @@ func (c *Client) runPromptCall(req dialect.StartTurnRequest, ap *activePrompt, r
 
 	c.mu.Lock()
 	ap.wireDone = true
-	abandoned := ap.abandoned && c.activePrompts[req.NativeID] == ap
+	close(ap.wireDoneCh)
+	needCleanup := ap.abandoned && !ap.cleanedUp && c.activePrompts[req.NativeID] == ap
+	if needCleanup {
+		ap.cleanedUp = true
+	}
 	c.mu.Unlock()
-	if abandoned {
-		drainErr := c.drainNotifications()
-		c.mu.Lock()
-		if drainErr != nil && !errors.Is(drainErr, rpc.ErrConnClosed) {
-			c.taintedSessions[req.NativeID] = true
-		}
-		if c.activePrompts[req.NativeID] == ap {
-			delete(c.activePrompts, req.NativeID)
-		}
-		c.mu.Unlock()
-		ap.cancelApproval()
+	if needCleanup {
+		c.cleanupAbandonedPrompt(req.NativeID, ap)
 	}
 	resCh <- promptCallResult{resp: resp, err: err}
+}
+
+func (c *Client) cleanupAbandonedPrompt(nativeID string, ap *activePrompt) {
+	drainErr := c.drainNotifications()
+	c.mu.Lock()
+	if drainErr != nil && !errors.Is(drainErr, rpc.ErrConnClosed) {
+		c.taintedSessions[nativeID] = true
+	}
+	if c.activePrompts[nativeID] == ap {
+		delete(c.activePrompts, nativeID)
+	}
+	c.mu.Unlock()
+	ap.cancelApproval()
 }
 
 func (c *Client) abandonPrompt(ctx context.Context, nativeID string, ap *activePrompt) {
 	c.mu.Lock()
 	ap.abandoned = true
+	needCleanup := ap.wireDone && !ap.cleanedUp && c.activePrompts[nativeID] == ap
+	if needCleanup {
+		ap.cleanedUp = true
+	}
 	c.mu.Unlock()
 	ap.cancelApproval()
+	if needCleanup {
+		c.cleanupAbandonedPrompt(nativeID, ap) //nolint:contextcheck // drains against connection ctx so abandoned cleanup is not skipped by caller ctx
+		return
+	}
 
-	// Wait until runPromptCall has been scheduled before dispatching session/cancel
-	// so cancellation does not race ahead of session/prompt.
+	// Wait until session/prompt has actually finished writing to the wire
+	// before dispatching session/cancel so cancel cannot precede prompt.
 	cancelCtx, cancelTimeout := context.WithTimeout(context.WithoutCancel(ctx), abandonCancelTimeout)
 	defer cancelTimeout()
 	select {
-	case <-ap.started:
+	case <-ap.sent:
+	case <-ap.wireDoneCh:
+		return
 	case <-c.doneCh:
 		return
 	case <-cancelCtx.Done():

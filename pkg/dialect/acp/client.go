@@ -60,6 +60,7 @@ func newClient(provider dialect.Provider, tr dialect.Transport, cb dialect.Callb
 			label := dialect.DirectionServerToClient
 			if dir == rpc.ClientToServer {
 				label = dialect.DirectionClientToServer
+				c.markPromptSent(raw)
 			}
 			c.emitter.RawFrame("", "", label, raw)
 		},

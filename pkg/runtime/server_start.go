@@ -194,6 +194,7 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 	curPool, poolLive := rt.pool.Get(key)
 	isCurrentLive := poolLive && curPool != nil && curPool.ID() == serverID
 	if rt.closed || !stillValid || !isCurrentLive {
+		isClosed := rt.closed
 		rt.mu.Unlock()
 		rt.accountEnvMu.RUnlock()
 		if isCurrentLive {
@@ -203,7 +204,7 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 		}
 		_ = ignoreClosed(client.Close())
 		_ = rp.CleanupGrokSock()
-		if rt.closed {
+		if isClosed {
 			return ServerInfo{}, ErrRuntimeClosed
 		}
 		if invalidErr != nil {
