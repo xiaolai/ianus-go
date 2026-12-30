@@ -19,6 +19,10 @@ const maxAccountIDLen = 128
 
 var validAccountIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
+// POSIX rename(2) / Windows MoveFileEx lack atomic target-inode CAS; uncooperative
+// replace-by-rename or post-check writes via an open fd remain OS limits.
+var osRename = os.Rename
+
 type resolvedPaths struct {
 	sourceDir string
 	homeRoot  string
@@ -363,15 +367,20 @@ func publishReplaceWithBackup(tmpPath, destPath, plannedDestDigest string, rejec
 	if !os.SameFile(destFI, backupFI) {
 		return fmt.Errorf("%w: destination %q replaced concurrently during sync", ErrConflict, destPath)
 	}
-	// POSIX rename(2) / Windows MoveFileEx cannot atomically compare the target
-	// inode at rename time; backupPath preserves the verified inode for recovery
-	// if rename fails mid-flight.
-	if err := os.Rename(tmpPath, destPath); err != nil { //nolint:gosec // G703: staged file inside verified destination directory
+	if err := osRename(tmpPath, destPath); err != nil { //nolint:gosec // G703: staged file inside verified destination directory
 		if rErr := restoreBackupIfDisplaced(backupPath, destPath); rErr != nil {
 			keepBackup = true
 			return fmt.Errorf("sync: rename %q -> %q: %w (backup retained at %q: %v)", tmpPath, destPath, err, backupPath, rErr)
 		}
 		return fmt.Errorf("sync: rename %q -> %q: %w", tmpPath, destPath, err)
+	}
+	postDigest, postExists, postNonRegular, pErr := hashRegularNoFollow(backupPath)
+	if pErr != nil || postNonRegular || !postExists || postDigest != plannedDestDigest {
+		keepBackup = true
+		if pErr != nil {
+			return fmt.Errorf("%w: destination %q modified concurrently during sync (backup retained at %q): %w", ErrConflict, destPath, backupPath, pErr)
+		}
+		return fmt.Errorf("%w: destination %q modified concurrently during sync (backup retained at %q)", ErrConflict, destPath, backupPath)
 	}
 	return nil
 }

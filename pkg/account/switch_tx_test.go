@@ -186,8 +186,11 @@ func TestSwitchLockValidationAndTxGuards(t *testing.T) {
 	}
 
 	// Capabilities & Grok socket helpers coverage.
-	if e := LookupModeCapability(ProviderCodex, runtime.GOOS, state.IsolationNative); e.Capability != CapSingleSlotNative {
+	if e := LookupModeCapability(ProviderCodex, "darwin", state.IsolationNative); e.Capability != CapSingleSlotNative {
 		t.Fatalf("native cap = %s, want %s", e.Capability, CapSingleSlotNative)
+	}
+	if e := LookupCapability(ProviderCodex, "windows"); e.Status != StatusUnsupported {
+		t.Fatalf("windows codex status = %s, want %s", e.Status, StatusUnsupported)
 	}
 	if e := LookupModeCapability(ProviderCodex, runtime.GOOS, state.IsolationMode(99)); e.Status != StatusUnsupported {
 		t.Fatalf("bogus mode status = %s, want %s", e.Status, StatusUnsupported)

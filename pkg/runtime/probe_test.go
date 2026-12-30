@@ -30,6 +30,7 @@ func openProbeTestRuntime(t *testing.T, clock state.Clock, runner quota.Runner, 
 	t.Helper()
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = t.TempDir()
+	cfg.GOOS = "darwin"
 	cfg.Clock = clock
 	cfg.QuotaRunner = runner
 	cfg.KillGrace = 1 * time.Second

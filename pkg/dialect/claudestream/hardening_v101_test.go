@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/dialect/claudestream"
 )
@@ -259,4 +260,112 @@ func TestWriteJSONDeadlineAndShortWriteTerminateTransport(t *testing.T) {
 			t.Fatal("expected short write to close transport")
 		}
 	})
+}
+
+type hookSink struct{ fn func(activity.Envelope) }
+
+func (h hookSink) Emit(e activity.Envelope) { h.fn(e) }
+
+func TestCloseSessionDuringFirstTurnAdmissionRetiresClient(t *testing.T) {
+	pp := newPipePair()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var sc dialect.SessionClient
+	var once sync.Once
+	closeErrCh := make(chan error, 1)
+	sink := hookSink{fn: func(e activity.Envelope) {
+		if e.Kind == activity.KindTurnStarted {
+			once.Do(func() {
+				go func() { closeErrCh <- sc.CloseSession(ctx, "s-race") }()
+				select {
+				case err := <-closeErrCh:
+					closeErrCh <- err
+				case <-time.After(2 * time.Second):
+					closeErrCh <- errors.New("timed out waiting for CloseSession")
+				}
+			})
+		}
+	}}
+
+	var err error
+	sc, err = claudestream.New().Attach(ctx, pp.client, dialect.Callbacks{Sink: sink}, dialect.AttachOptions{})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer func() { _ = sc.Close() }()
+	defer pp.closePeer()
+
+	if _, err := sc.StartSession(ctx, dialect.StartSessionRequest{SessionID: "s-race"}); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	_, err = sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-race", TurnID: "t-race", Prompt: "hello"})
+	if !errors.Is(err, dialect.ErrClientClosed) {
+		t.Fatalf("StartTurn err = %v, want ErrClientClosed", err)
+	}
+	if cErr := <-closeErrCh; cErr != nil {
+		t.Fatalf("CloseSession err = %v", cErr)
+	}
+	select {
+	case <-sc.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected client retired after concurrent CloseSession")
+	}
+}
+
+func TestCloseSessionMismatchedIDIsNoop(t *testing.T) {
+	pp := newPipePair()
+	sc, err := claudestream.New().Attach(context.Background(), pp.client, dialect.Callbacks{}, dialect.AttachOptions{})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer func() { _ = sc.Close() }()
+	defer pp.closePeer()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Unbound idle client ignores non-empty close.
+	if err := sc.CloseSession(ctx, "s-orphan"); err != nil {
+		t.Fatalf("unbound CloseSession err = %v", err)
+	}
+	select {
+	case <-sc.Done():
+		t.Fatal("unbound non-empty CloseSession must not close client")
+	default:
+	}
+
+	go func() {
+		scan := bufio.NewScanner(pp.peerR)
+		for scan.Scan() {
+			_, _ = fmt.Fprintf(pp.peerW, `{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"ok"}`+"\n")
+		}
+	}()
+
+	if _, err := sc.StartSession(ctx, dialect.StartSessionRequest{SessionID: "s-b"}); err != nil {
+		t.Fatalf("StartSession s-b: %v", err)
+	}
+	if res, err := sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-b", TurnID: "t-1", Prompt: "first"}); err != nil || res.Status != "completed" {
+		t.Fatalf("StartTurn t-1 = (%+v, %v)", res, err)
+	}
+	if err := sc.CloseSession(ctx, "s-a"); err != nil {
+		t.Fatalf("mismatched CloseSession err = %v", err)
+	}
+	select {
+	case <-sc.Done():
+		t.Fatal("mismatched CloseSession(s-a) closed active session s-b")
+	default:
+	}
+	if res, err := sc.StartTurn(ctx, dialect.StartTurnRequest{SessionID: "s-b", TurnID: "t-2", Prompt: "second"}); err != nil || res.Status != "completed" {
+		t.Fatalf("StartTurn t-2 after mismatched close = (%+v, %v)", res, err)
+	}
+	// Empty ID still tears down unconditionally once used.
+	if err := sc.CloseSession(ctx, ""); err != nil {
+		t.Fatalf("unconditional CloseSession err = %v", err)
+	}
+	select {
+	case <-sc.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected unconditional CloseSession(\"\") to retire used client")
+	}
 }

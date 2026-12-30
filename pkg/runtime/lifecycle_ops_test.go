@@ -87,6 +87,95 @@ func TestHardeningOpenSessionEnvAndCreateFailureCleanup(t *testing.T) {
 	}
 }
 
+func TestCloseSessionRepeatedDoesNotCloseSharedNativeSession(t *testing.T) {
+	ctx := t.Context()
+	turnStarted := make(chan struct{})
+	releaseTurn := make(chan struct{})
+	d := &trackingDialect{stubDialect: stubDialect{
+		id:       "stub-v1",
+		provider: dialect.ProviderAgy,
+		onStart: func(ctx context.Context, _ dialect.StartTurnRequest, _ dialect.Callbacks) (dialect.TurnResult, error) {
+			close(turnStarted)
+			select {
+			case <-releaseTurn:
+				return dialect.TurnResult{Status: "completed", StopReason: "end_turn"}, nil
+			case <-ctx.Done():
+				return dialect.TurnResult{}, ctx.Err()
+			}
+		},
+	}}
+	rt := openStubRuntime(t, &d.stubDialect, 64)
+	rt.registry = dialect.NewRegistry(d)
+	defer func() { _ = rt.Close(context.Background()) }()
+
+	acctOld, err := rt.RegisterAccount(ctx, RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{AccountID: "a-repeat-old", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn},
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount old: %v", err)
+	}
+	acct, err := rt.RegisterAccount(ctx, RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{AccountID: "a-repeat", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, AuthState: state.AuthLoggedIn},
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount: %v", err)
+	}
+	srv, err := rt.StartServer(ctx, acct.AccountID, ServerOptions{CWD: t.TempDir()})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	// Seed session A under a distinct account row sharing "native-stub" so SQLite's
+	// per-(provider, account, gen, native_id) index permits opening B with the same NativeID.
+	sessA, err := rt.store.CreateSession(ctx, journal.SessionRecord{
+		SessionID: "sess-a", ServerID: srv.ServerID, AccountID: acctOld.AccountID,
+		Provider: string(account.ProviderAgy), Dialect: srv.Dialect,
+		AccountGeneration: acctOld.Generation, NativeID: "native-stub",
+		IsolationMode: uint8(state.IsolationIsolated), CWD: t.TempDir(),
+		State: uint8(state.SessionActive),
+	})
+	if err != nil {
+		t.Fatalf("seed sess-a: %v", err)
+	}
+	if err := rt.CloseSession(ctx, sessA.SessionID); err != nil {
+		t.Fatalf("first CloseSession A: %v", err)
+	}
+	if got := d.closedSessions.Load(); got != 1 {
+		t.Fatalf("closedSessions after first close A = %d, want 1", got)
+	}
+
+	// Open session B sharing the same server and nativeSession ("native-stub").
+	sessB, err := rt.OpenSession(ctx, OpenSessionRequest{SessionID: "sess-b", ServerID: srv.ServerID, CWD: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenSession B: %v", err)
+	}
+	if sessB.NativeID != sessA.NativeID {
+		t.Fatalf("expected shared nativeID, got A=%q B=%q", sessA.NativeID, sessB.NativeID)
+	}
+	turnDone := make(chan TurnResult, 1)
+	go func() {
+		res, _ := rt.RunTurn(ctx, RunTurnRequest{SessionID: sessB.SessionID, Prompt: "hi"})
+		turnDone <- res
+	}()
+	select {
+	case <-turnStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for session B turn to start")
+	}
+
+	// Repeated close of already-closed session A must skip client.CloseSession.
+	if err := rt.CloseSession(ctx, sessA.SessionID); err != nil {
+		t.Fatalf("second CloseSession A: %v", err)
+	}
+	if got := d.closedSessions.Load(); got != 1 {
+		t.Fatalf("repeated CloseSession A called client.CloseSession again: count=%d, want 1", got)
+	}
+	close(releaseTurn)
+	res := <-turnDone
+	if res.Err != nil || res.State != state.TurnCompleted {
+		t.Fatalf("session B turn = (%+v, %v), want completed", res, res.Err)
+	}
+}
+
 func TestHardeningSkipStartupReconcileAndSubscribeFromHiSeq(t *testing.T) {
 	ctx := t.Context()
 	home := t.TempDir()

@@ -88,10 +88,23 @@ func TestCheckWireGoldenFixturesMatchAndAreSanitized(t *testing.T) {
 		if strings.Contains(s, "Bearer ") || strings.Contains(s, "sk-") || strings.Contains(s, "ya29.") || strings.Contains(s, "ghp_") {
 			t.Fatalf("fixture %s.json appears to contain secret token material", spec.Target)
 		}
-		// Check non-session_id content stays unchanged under redactor (claude init uses literal session_id).
+		// Check non-session_id content stays unchanged under redactor (claude init uses literal session_id;
+		// acp-gemini authMethods metadata has one literal "api-key": { object key).
 		baseline := strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
-		if spec.Target != "claudestream" && redactor.RedactText(s) != baseline {
-			t.Fatalf("fixture %s.json triggered activity.Redactor canary", spec.Target)
+		switch spec.Target {
+		case "claudestream":
+		case "acp-gemini":
+			if strings.Count(baseline, `"api-key": {`) != 1 {
+				t.Fatalf("fixture %s.json expected exactly 1 %q occurrence", spec.Target, `"api-key": {`)
+			}
+			want := strings.Replace(baseline, `"api-key": {`, `"api-key": [REDACTED]`, 1)
+			if got := redactor.RedactText(s); got != want {
+				t.Fatalf("fixture %s.json triggered unexpected activity.Redactor canary:\ngot:  %s\nwant: %s", spec.Target, got, want)
+			}
+		default:
+			if redactor.RedactText(s) != baseline {
+				t.Fatalf("fixture %s.json triggered activity.Redactor canary", spec.Target)
+			}
 		}
 	}
 

@@ -62,6 +62,7 @@ func openR1Runtime(t *testing.T, clk *state.FakeClock, runner quota.Runner) *Run
 	t.Helper()
 	cfg := DefaultConfig()
 	cfg.HomeDir = t.TempDir()
+	cfg.GOOS = "darwin"
 	cfg.Clock = clk
 	cfg.QuotaRunner = runner
 	missingBin := filepath.Join(t.TempDir(), "nonexistent-cli")
@@ -442,6 +443,7 @@ func TestR1ReadOnlyV1AndAgyLockPathPropagation(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.HomeDir = home
+	cfg.GOOS = "darwin"
 	cfg.ReadOnly = true
 	cfg.AgyLockPath = lockPath
 	cfg.QuotaRunner = runner
@@ -500,6 +502,7 @@ func TestR2OlderTimeoutPreservesFresherRecordMetadata(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.HomeDir = home
+	cfg.GOOS = "darwin"
 	cfg.Clock = clk
 	cfg.AgyLockPath = lockPath
 	cfg.QuotaRunner = runner

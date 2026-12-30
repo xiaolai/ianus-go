@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -178,6 +179,9 @@ func (c *Client) failCall(ctx context.Context, conn *pipeConn, method, op string
 	c.invalidateConn(conn)
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if _, ok := ctx.Deadline(); ok && errors.Is(err, os.ErrDeadlineExceeded) {
+		return context.DeadlineExceeded
 	}
 	if c.isClosed() {
 		return ErrClientClosed

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"testing"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
@@ -32,6 +33,7 @@ func TestRuntimePreviewAndSyncLifecycle(t *testing.T) {
 
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = home
+	cfg.GOOS = "darwin"
 	cfg.SkipStartupReconcile = true
 	rt, err := runtime.Open(ctx, cfg)
 	if err != nil {
@@ -130,6 +132,7 @@ func TestRuntimeSyncRejectsCustomProfileDirAndNativeMode(t *testing.T) {
 
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = home
+	cfg.GOOS = "darwin"
 	cfg.SkipStartupReconcile = true
 	rt, err := runtime.Open(ctx, cfg)
 	if err != nil {
@@ -184,5 +187,32 @@ func TestRuntimeSyncRejectsCustomProfileDirAndNativeMode(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(home, "engines", "codex", "acct-native")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("native-mode account sync created default dest dir: %v", statErr)
+	}
+}
+
+func TestRuntimeWindowsDefaultGOOSFailsClosed(t *testing.T) {
+	if e := account.LookupCapability(account.ProviderCodex, "windows"); e.Status != account.StatusUnsupported {
+		t.Fatalf("LookupCapability(codex, windows) = %s, want %s", e.Status, account.StatusUnsupported)
+	}
+	cfg := runtime.DefaultConfig()
+	cfg.HomeDir = filepath.Join(t.TempDir(), "ianus-home")
+	cfg.SkipStartupReconcile = true
+	if goruntime.GOOS != "windows" {
+		cfg.GOOS = "windows"
+	}
+	rt, err := runtime.Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runtime.Open: %v", err)
+	}
+	defer func() { _ = rt.Close(context.Background()) }()
+	if _, err := rt.RegisterAccount(context.Background(), runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "acct-win",
+			Provider:  account.ProviderCodex,
+			Mode:      state.IsolationIsolated,
+			AuthState: state.AuthUnknown,
+		},
+	}); !errors.Is(err, account.ErrUnsupportedCapability) {
+		t.Fatalf("RegisterAccount on windows err = %v, want ErrUnsupportedCapability", err)
 	}
 }

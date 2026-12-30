@@ -131,6 +131,12 @@ func (rt *Runtime) closeSession(ctx context.Context, sessionID string) error {
 		}
 		return err
 	}
+	if state.SessionState(sess.State) == state.SessionClosed {
+		rt.mu.Lock()
+		delete(rt.sessionDigests, sessionID)
+		rt.mu.Unlock()
+		return nil
+	}
 
 	rt.mu.Lock()
 	att := rt.servers[sess.ServerID]

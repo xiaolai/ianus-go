@@ -156,6 +156,9 @@ func (c *Client) failCall(ctx context.Context, conn *net.UnixConn, method, op st
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if _, ok := ctx.Deadline(); ok && errors.Is(err, os.ErrDeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
 	if c.isClosed() {
 		return ErrClientClosed
 	}

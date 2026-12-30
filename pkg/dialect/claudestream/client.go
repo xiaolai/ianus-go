@@ -178,12 +178,17 @@ func (*Client) ResumeSession(_ context.Context, _ dialect.ResumeSessionRequest) 
 }
 
 // CloseSession clears local session tracking and retires the subprocess once
-// a turn has been sent on the stream so a subsequent distinct logical session
-// cannot inherit prior conversation context.
-func (c *Client) CloseSession(_ context.Context, _ string) error {
+// a turn has been started or sent on the stream so a subsequent distinct
+// logical session cannot inherit prior conversation context. Non-empty id
+// mismatches and unbound idle closes are no-ops.
+func (c *Client) CloseSession(_ context.Context, id string) error {
 	c.mu.Lock()
+	if id != "" && ((c.logicalSession != "" && id != c.logicalSession && id != c.nativeSession) || (c.logicalSession == "" && c.activeTurn == nil && !c.used)) {
+		c.mu.Unlock()
+		return nil
+	}
 	c.logicalSession = ""
-	shouldClose := c.used
+	shouldClose := c.used || c.activeTurn != nil
 	c.mu.Unlock()
 	if shouldClose {
 		return c.Close()

@@ -78,6 +78,57 @@ func TestPublishReplaceWithBackupAndRestore(t *testing.T) {
 	if got, rErr := os.ReadFile(missingDest); rErr != nil || string(got) != "backup-data\n" { //nolint:gosec // G304: test temp dir path
 		t.Fatalf("existing dest overwritten: (%q, %v)", got, rErr)
 	}
+
+	// 5. Concurrent in-place mutation between os.SameFile and osRename retains
+	// backupPath with the concurrent writer's bytes and returns ErrConflict
+	// without restoring over destPath.
+	origMut := []byte("original-v5\n")
+	mutated := []byte("concurrent-writer-bytes\n")
+	destMut := filepath.Join(dir, "dest-mut.txt")
+	if err := os.WriteFile(destMut, origMut, 0o600); err != nil {
+		t.Fatalf("write destMut: %v", err)
+	}
+	if err := os.WriteFile(tmpPath, []byte("new-v5\n"), 0o600); err != nil {
+		t.Fatalf("write stage v5: %v", err)
+	}
+	savedRename := osRename
+	t.Cleanup(func() { osRename = savedRename })
+	osRename = func(src, dst string) error {
+		f, oErr := os.OpenFile(dst, os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // G304: test temp dir path
+		if oErr != nil {
+			return oErr
+		}
+		if _, wErr := f.Write(mutated); wErr != nil {
+			_ = f.Close()
+			return wErr
+		}
+		if cErr := f.Close(); cErr != nil {
+			return cErr
+		}
+		return savedRename(src, dst)
+	}
+	err = publishReplaceWithBackup(tmpPath, destMut, DigestBytes(origMut), func(string) error { return nil })
+	osRename = savedRename
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("post-rename mutation err = %v, want ErrConflict", err)
+	}
+	backups, gErr := filepath.Glob(filepath.Join(dir, ".ianus-backup-*.tmp"))
+	if gErr != nil {
+		t.Fatalf("glob backups: %v", gErr)
+	}
+	var foundMutated bool
+	for _, bp := range backups {
+		if b, rErr := os.ReadFile(bp); rErr == nil && string(b) == string(mutated) { //nolint:gosec // G304: test temp dir path
+			foundMutated = true
+			break
+		}
+	}
+	if !foundMutated {
+		t.Fatalf("expected retained backup containing %q, backups=%v err=%v", mutated, backups, err)
+	}
+	if got, rErr := os.ReadFile(destMut); rErr != nil || string(got) != "new-v5\n" { //nolint:gosec // G304: test temp dir path
+		t.Fatalf("destMut = (%q, %v), want %q (must not restore backup over dest)", got, rErr, "new-v5\n")
+	}
 }
 
 func TestPolicyAndAtomicHelpers(t *testing.T) {
