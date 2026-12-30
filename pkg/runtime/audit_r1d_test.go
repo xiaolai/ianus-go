@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,8 +15,19 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/approval"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/journal"
+	"github.com/xiaolai/ianus-go/pkg/quota"
+	"github.com/xiaolai/ianus-go/pkg/quota/model"
 	"github.com/xiaolai/ianus-go/pkg/state"
 )
+
+const envAuditSleepHelper = "IANUS_AUDIT_SLEEP_HELPER"
+
+func TestHelperSleep(t *testing.T) {
+	if os.Getenv(envAuditSleepHelper) != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+}
 
 type stubDialect struct {
 	id         dialect.DialectID
@@ -36,7 +48,15 @@ func (d *stubDialect) Provider() dialect.Provider {
 func (d *stubDialect) ProtocolVersion() string            { return "1" }
 func (d *stubDialect) Capabilities() dialect.Capabilities { return dialect.Capabilities{} }
 func (d *stubDialect) BuildLaunchPlan(_ dialect.Profile, _ dialect.LaunchOptions) (dialect.LaunchPlan, error) {
-	return dialect.LaunchPlan{Binary: "/bin/sh", Args: []string{"-c", "sleep 30"}}, nil
+	exe, err := os.Executable()
+	if err != nil {
+		return dialect.LaunchPlan{}, err
+	}
+	return dialect.LaunchPlan{
+		Binary: exe,
+		Args:   []string{"-test.run=^TestHelperSleep$"},
+		Env:    append(os.Environ(), envAuditSleepHelper+"=1"),
+	}, nil
 }
 func (d *stubDialect) Attach(_ context.Context, _ dialect.Transport, cb dialect.Callbacks, _ dialect.AttachOptions) (dialect.SessionClient, error) {
 	d.attachCnt.Add(1)
@@ -670,6 +690,56 @@ func TestFix10_BusEventSinkFiltersCanonicalTurnLifecycleEvents(t *testing.T) {
 	}
 	if counts[activity.KindRawFrame] != 1 || counts[activity.KindMessageDelta] != 1 || counts[activity.KindToolStarted] != 1 {
 		t.Fatalf("expected L2/L1 non-lifecycle events preserved, got %+v", counts)
+	}
+}
+
+func TestReduceActiveProbePreservesNewerCooldownEvenWithLaterObservedAt(t *testing.T) {
+	d := &stubDialect{id: "stub-v1", provider: dialect.ProviderAgy}
+	rt := openStubRuntime(t, d, 16)
+	defer func() { _ = rt.Close(context.Background()) }()
+
+	t100 := time.Unix(1767000100, 0).UTC()
+	t110 := t100.Add(10 * time.Second)
+	t120 := t100.Add(20 * time.Second)
+	t125 := t100.Add(25 * time.Second)
+	until := t120.Add(5 * time.Minute).UnixNano()
+	rem50 := int64(5000)
+	pct50 := 50.0
+	acct := account.Account{AccountID: "a-cd", Provider: account.ProviderAgy, Mode: state.IsolationIsolated, Generation: 1}
+	prev := journal.AccountProbeRecord{
+		AccountID:     acct.AccountID,
+		Generation:    1,
+		HasSnapshot:   true,
+		ObservedAt:    t100.UnixNano(),
+		FetchedAt:     t120.UnixNano(),
+		WindowStatus:  uint8(model.WindowAvailable),
+		RemainingBP:   &rem50,
+		CooldownKind:  uint8(model.CooldownQuota429),
+		CooldownUntil: &until,
+		BalanceJSON:   encodeBalanceJSON(nil, t120.UnixNano()),
+	}
+	obs := quota.Observation{
+		AccountID:    acct.AccountID,
+		Provider:     acct.Provider,
+		Generation:   1,
+		Availability: quota.AvailabilityObserved,
+		ObservedAt:   &t125,
+		FetchedAt:    t125,
+		Windows:      []quota.QuotaWindow{{ID: "5h", RemainingPct: &pct50, Status: model.WindowAvailable}},
+	}
+	rec, merged, persist := rt.reduceActiveProbe(acct, obs, prev, true, quota.DefaultTTL, quota.DefaultLowThresholdBP, uint64(t110.UnixNano()))
+	if !persist || rec.CooldownKind != uint8(model.CooldownQuota429) || rec.CooldownUntil == nil || *rec.CooldownUntil != until {
+		t.Fatalf("expected cooldown preserved when probeStart=110 < setAt=120, got persist=%v rec=%+v", persist, rec)
+	}
+	if merged.Cooldown == nil || merged.Cooldown.Kind != model.CooldownQuota429 || merged.Cooldown.Until == nil || !merged.Cooldown.Until.Equal(time.Unix(0, until).UTC()) {
+		t.Fatalf("merged observation lost cooldown: %+v", merged.Cooldown)
+	}
+	if merged.Balance != nil {
+		t.Fatalf("cooldown_set_at-only metadata leaked into Balance: %+v", merged.Balance)
+	}
+	_, keptSetAt := decodeBalanceJSON(rec.BalanceJSON)
+	if keptSetAt != t120.UnixNano() {
+		t.Fatalf("cooldown_set_at = %d, want %d", keptSetAt, t120.UnixNano())
 	}
 }
 

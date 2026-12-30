@@ -75,23 +75,28 @@ func (rt *Runtime) buildProbeRecordAndObs(
 	if len(windowsJSON) == 0 {
 		windowsJSON = []byte("[]")
 	}
-	var balanceJSON []byte
-	if merged.Balance != nil {
-		balanceJSON = mustJSON(merged.Balance)
+	var prevBal *quota.BalanceSnapshot
+	var prevCooldownSetAt int64
+	if sameGenPrev {
+		prevBal, prevCooldownSetAt = decodeBalanceJSON(existing.BalanceJSON)
 	}
 	if !obsOK && sameGenPrev && next.HasSnapshot {
 		if len(existing.WindowsJSON) > 0 {
 			windowsJSON = append([]byte(nil), existing.WindowsJSON...)
 			merged.Windows = decodeWindowsJSON(windowsJSON)
 		}
-		if existing.BalanceJSON != nil && merged.Balance == nil {
-			balanceJSON = append([]byte(nil), existing.BalanceJSON...)
-			var prevBal quota.BalanceSnapshot
-			if json.Unmarshal(balanceJSON, &prevBal) == nil {
-				merged.Balance = &prevBal
-			}
+		if prevBal != nil && merged.Balance == nil {
+			merged.Balance = prevBal
 		}
 	}
+	var nextCooldownSetAt int64
+	if next.CooldownKind == model.CooldownQuota429 && next.CooldownUntil > 0 {
+		nextCooldownSetAt = prevCooldownSetAt
+		if (obs.Cooldown != nil && obs.Cooldown.Kind == quota.CooldownQuota429) || nextCooldownSetAt == 0 {
+			nextCooldownSetAt = max(nextCooldownSetAt, nonNegInt64(merged.FetchedAt.UTC().UnixNano()))
+		}
+	}
+	balanceJSON := encodeBalanceJSON(merged.Balance, nextCooldownSetAt)
 
 	rec := journal.AccountProbeRecord{
 		AccountID:     acct.AccountID,
@@ -198,13 +203,7 @@ func decodeWindowsJSON(raw []byte) []quota.QuotaWindow {
 
 func (rt *Runtime) observationFromRecord(rec journal.AccountProbeRecord, provider account.Provider, mode state.IsolationMode, stale bool) quota.Observation {
 	wins := decodeWindowsJSON(rec.WindowsJSON)
-	var bal *quota.BalanceSnapshot
-	if len(rec.BalanceJSON) > 0 {
-		var b quota.BalanceSnapshot
-		if json.Unmarshal(rec.BalanceJSON, &b) == nil {
-			bal = &b
-		}
-	}
+	bal, _ := decodeBalanceJSON(rec.BalanceJSON)
 	var obsAt *time.Time
 	if rec.HasSnapshot {
 		t := time.Unix(0, rec.ObservedAt).UTC()
@@ -323,4 +322,58 @@ func probeStateFromRecord(rec journal.AccountProbeRecord, exists bool, acctGen i
 		qs.CooldownUntil = uint64(*rec.CooldownUntil)
 	}
 	return qs
+}
+
+type balanceRecordEnvelope struct {
+	Available     *bool               `json:"available,omitempty"`
+	Unlimited     *bool               `json:"unlimited,omitempty"`
+	Credits       *float64            `json:"credits,omitempty"`
+	Balances      []quota.BalanceInfo `json:"balances,omitempty"`
+	CooldownSetAt int64               `json:"cooldown_set_at,omitempty"`
+}
+
+func encodeBalanceJSON(bal *quota.BalanceSnapshot, cooldownSetAt int64) []byte {
+	if bal == nil && cooldownSetAt <= 0 {
+		return nil
+	}
+	env := balanceRecordEnvelope{CooldownSetAt: max(0, cooldownSetAt)}
+	if bal != nil {
+		env.Available, env.Unlimited, env.Credits, env.Balances = bal.Available, bal.Unlimited, bal.Credits, bal.Balances
+	}
+	return mustJSON(env)
+}
+
+func decodeBalanceJSON(raw []byte) (*quota.BalanceSnapshot, int64) {
+	if len(raw) == 0 {
+		return nil, 0
+	}
+	var env balanceRecordEnvelope
+	if json.Unmarshal(raw, &env) != nil {
+		return nil, 0
+	}
+	if env.Available == nil && env.Unlimited == nil && env.Credits == nil && len(env.Balances) == 0 {
+		return nil, env.CooldownSetAt
+	}
+	return &quota.BalanceSnapshot{
+		Available: env.Available, Unlimited: env.Unlimited, Credits: env.Credits, Balances: env.Balances,
+	}, env.CooldownSetAt
+}
+
+// preserveNewerQuota429Cooldown prevents an older probe or passive signal from
+// clearing a headerless HTTP 429 cooldown recorded after it began.
+func preserveNewerQuota429Cooldown(prev journal.AccountProbeRecord, hasPrev bool, acctGen int64, obsNS, probeStartNS uint64, next *model.QuotaState) {
+	if !hasPrev || prev.Generation != acctGen || next.CooldownKind != model.CooldownNone {
+		return
+	}
+	if prev.CooldownKind != uint8(model.CooldownQuota429) || prev.CooldownUntil == nil || *prev.CooldownUntil <= 0 {
+		return
+	}
+	_, setAt := decodeBalanceJSON(prev.BalanceJSON)
+	if setAt <= 0 {
+		return
+	}
+	if obsNS < uint64(setAt) || (probeStartNS > 0 && probeStartNS < uint64(setAt)) {
+		next.CooldownKind = model.CooldownQuota429
+		next.CooldownUntil = uint64(*prev.CooldownUntil)
+	}
 }

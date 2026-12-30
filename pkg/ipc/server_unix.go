@@ -20,6 +20,7 @@ type Server struct {
 	absPath    string
 	handler    Handler
 	verifyPeer func(*net.UnixConn) error
+	acceptConn func(*net.UnixListener) (*net.UnixConn, error)
 
 	mu        sync.Mutex
 	listener  *net.UnixListener
@@ -117,14 +118,28 @@ func (s *Server) Serve(ctx context.Context) error {
 	ln := s.listener
 	s.mu.Unlock()
 
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer func() {
+		serveCancel()
+		s.closeActiveConns()
+		s.wg.Wait()
+	}()
+
 	stopAfter := context.AfterFunc(ctx, func() {
 		_ = s.Close()
 	})
 	defer stopAfter()
-	defer s.wg.Wait()
 
 	for {
-		conn, err := ln.AcceptUnix()
+		var (
+			conn *net.UnixConn
+			err  error
+		)
+		if s.acceptConn != nil {
+			conn, err = s.acceptConn(ln)
+		} else {
+			conn, err = ln.AcceptUnix()
+		}
 		if err != nil {
 			s.mu.Lock()
 			closed := s.closed
@@ -151,7 +166,19 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.wg.Add(1)
 		s.mu.Unlock()
 
-		go s.serveConn(ctx, conn)
+		go s.serveConn(serveCtx, conn)
+	}
+}
+
+func (s *Server) closeActiveConns() {
+	s.mu.Lock()
+	conns := make([]*net.UnixConn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
 	}
 }
 

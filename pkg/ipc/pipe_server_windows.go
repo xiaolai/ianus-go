@@ -16,6 +16,7 @@ type Server struct {
 	cfg      ServerConfig
 	pipeName string
 	handler  Handler
+	acceptFn func(windows.Handle, windows.Handle, windows.Handle) (bool, error)
 
 	mu         sync.Mutex
 	listening  bool
@@ -118,11 +119,10 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.firstPipe = windows.InvalidHandle
 	s.mu.Unlock()
 
-	stopAfter := context.AfterFunc(ctx, func() {
-		_ = s.Close()
-	})
-	defer stopAfter()
+	serveCtx, serveCancel := context.WithCancel(ctx)
 	defer func() {
+		serveCancel()
+		s.closeActiveConns()
 		s.wg.Wait()
 		s.mu.Lock()
 		s.serving = false
@@ -134,6 +134,11 @@ func (s *Server) Serve(ctx context.Context) error {
 		close(acceptDone)
 	}()
 
+	stopAfter := context.AfterFunc(ctx, func() {
+		_ = s.Close()
+	})
+	defer stopAfter()
+
 	connEv, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		closeWinHandle(pipe)
@@ -142,7 +147,15 @@ func (s *Server) Serve(ctx context.Context) error {
 	defer closeWinHandle(connEv)
 
 	for {
-		connected, err := s.acceptOne(pipe, connEv, stopEv)
+		var (
+			connected bool
+			err       error
+		)
+		if s.acceptFn != nil {
+			connected, err = s.acceptFn(pipe, connEv, stopEv)
+		} else {
+			connected, err = s.acceptOne(pipe, connEv, stopEv)
+		}
 		if !connected {
 			if isTransientAcceptErr(err) && !s.isClosed() && ctx.Err() == nil {
 				// Create the replacement instance before closing the dead one so
@@ -192,7 +205,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.wg.Add(1)
 		s.mu.Unlock()
 
-		go s.serveConn(ctx, conn)
+		go s.serveConn(serveCtx, conn)
 
 		if nextErr != nil {
 			if s.isClosed() || ctx.Err() != nil {
@@ -201,6 +214,18 @@ func (s *Server) Serve(ctx context.Context) error {
 			return nextErr
 		}
 		pipe = nextPipe
+	}
+}
+
+func (s *Server) closeActiveConns() {
+	s.mu.Lock()
+	conns := make([]*pipeConn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
 	}
 }
 

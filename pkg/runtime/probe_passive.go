@@ -102,8 +102,10 @@ func (rt *Runtime) applyCodexRateLimitsSignal(ctx context.Context, sig passiveQu
 	eventNS := nonNegUint64(sig.receivedAt.UTC().UnixNano())
 	remBP, hasVal := quota.SelectSummaryWindow(rl.Windows, sig.receivedAt)
 	var pCdu uint64
+	var cd *quota.CooldownInfo
 	if rl.Exhausted {
 		pCdu = cooldownUntilNS(sig.receivedAt, earliestReset(rl.Windows, sig.receivedAt), defaultQuota429Cooldown)
+		cd = &quota.CooldownInfo{Kind: quota.CooldownQuota429}
 	}
 	obs := rt.sanitizeObservation(quota.Observation{
 		AccountID:    acct.AccountID,
@@ -119,6 +121,7 @@ func (rt *Runtime) applyCodexRateLimitsSignal(ctx context.Context, sig passiveQu
 		TTLSeconds:   int64(quota.DefaultTTL / time.Second),
 		Windows:      rl.Windows,
 		Balance:      rl.Balance,
+		Cooldown:     cd,
 	})
 
 	rt.publishMu.Lock()
@@ -146,6 +149,7 @@ func (rt *Runtime) applyCodexRateLimitsSignal(ctx context.Context, sig passiveQu
 			if !dec.Applied {
 				return prev, nil, false, nil
 			}
+			preserveNewerQuota429Cooldown(prev, found, acct.Generation, eventNS, 0, &dec.State)
 			rec, mergedObs := rt.buildProbeRecordAndObs(acct, obs, prev, found, dec.State, true, quota.DefaultTTL)
 			return rec, rt.buildProbeActivities(acct, mergedObs), true, nil
 		},

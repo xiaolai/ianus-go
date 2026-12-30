@@ -499,3 +499,158 @@ func TestWindowsNamedPipeAcceptTransientNoDataRetry(t *testing.T) {
 		t.Fatalf("Ping after rapid close burst = (%+v, %v)", res, err)
 	}
 }
+
+func TestWindowsUnaryCallInvalidatesConnOnDeadlineAndIDMismatch(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) Read deadline expiry invalidates conn so late response cannot bleed into next RPC.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	pipeDL := testPipeName("dl")
+	startWinTestServer(t, ServerConfig{
+		SocketPath: pipeDL,
+		Handler: &winFakeHandler{
+			pingFn: func(pCtx context.Context) (PingResult, error) {
+				close(entered)
+				select {
+				case <-release:
+				case <-pCtx.Done():
+				}
+				return PingResult{OK: true, Version: "late"}, nil
+			},
+		},
+	})
+	cli, err := Dial(ctx, pipeDL)
+	if err != nil {
+		t.Fatalf("Dial dl: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	dlCtx, dlCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer dlCancel()
+	if _, err := cli.Ping(dlCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed-out Ping err = %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow Ping entry")
+	}
+	releaseOnce.Do(func() { close(release) })
+	if _, err := cli.Ping(ctx); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("follow-up Ping after deadline expiry err = %v, want ErrClientClosed", err)
+	}
+
+	// (b) Mismatched response ID rejects and invalidates conn.
+	pipeID := testPipeName("mismatch")
+	hPipe, err := createOwnerNamedPipe(pipeID, true)
+	if err != nil {
+		t.Fatalf("createOwnerNamedPipe: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = windows.ConnectNamedPipe(hPipe, nil)
+		conn, cErr := newPipeConn(hPipe, true)
+		if cErr != nil {
+			closeWinHandle(hPipe)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		fr := NewFramer(conn, 4096, 8)
+		_, _ = fr.ReadFrame()
+		_, _ = conn.Write([]byte(`{"id":"wrong-id","result":{"ok":true}}` + "\n"))
+		_, _ = fr.ReadFrame()
+	}()
+	clID, err := Dial(ctx, pipeID)
+	if err != nil {
+		t.Fatalf("Dial mismatch: %v", err)
+	}
+	defer func() { _ = clID.Close() }()
+	if _, err := clID.Ping(ctx); !errors.Is(err, ErrResponseIDMismatch) {
+		t.Fatalf("mismatch Ping err = %v, want ErrResponseIDMismatch", err)
+	}
+	if _, err := clID.Ping(ctx); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("follow-up Ping after ID mismatch err = %v, want ErrClientClosed", err)
+	}
+	_ = clID.Close()
+	<-done
+}
+
+func TestWindowsServerFatalAcceptCancelsAndClosesActiveConns(t *testing.T) {
+	ctx := context.Background()
+	subCanceled := make(chan struct{})
+	pipe := testPipeName("fatal")
+	srv, err := NewServer(ServerConfig{
+		SocketPath: pipe,
+		Handler: &winFakeHandler{
+			subscribeFn: func(sCtx context.Context, _ SubscribeRequest) (<-chan Event, error) {
+				ch := make(chan Event, 1)
+				ch <- Event{Seq: 1, Kind: "ready", Redacted: true}
+				go func() {
+					<-sCtx.Done()
+					close(ch)
+					close(subCanceled)
+				}()
+				return ch, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	fatalErr := errors.New("synthetic windows fatal accept")
+	triggerFatal := make(chan struct{})
+	var accepts atomic.Int32
+	srv.acceptFn = func(p, ce, se windows.Handle) (bool, error) {
+		if accepts.Add(1) <= 2 {
+			return srv.acceptOne(p, ce, se)
+		}
+		<-triggerFatal
+		return false, fatalErr
+	}
+	if err := srv.Listen(ctx); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	serveErrCh := make(chan error, 1)
+	go func() { serveErrCh <- srv.Serve(ctx) }()
+
+	idleCli, err := Dial(ctx, pipe)
+	if err != nil {
+		t.Fatalf("Dial idle: %v", err)
+	}
+	defer func() { _ = idleCli.Close() }()
+	sub, err := idleCli.Subscribe(ctx, SubscribeRequest{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+	if msg := <-sub.Messages(); msg.Event == nil || msg.Event.Seq != 1 {
+		close(triggerFatal)
+		t.Fatalf("expected initial ready event, got %+v", msg)
+	}
+	close(triggerFatal)
+
+	select {
+	case sErr := <-serveErrCh:
+		if !errors.Is(sErr, fatalErr) {
+			t.Fatalf("Serve err = %v, want %v", sErr, fatalErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Windows Serve hung on fatal accept error")
+	}
+	select {
+	case <-subCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Windows subscribe handler ctx not canceled on fatal accept error")
+	}
+	if _, err := idleCli.Ping(ctx); err == nil {
+		t.Fatal("expected idle Windows client connection closed on fatal accept error")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close after fatal accept: %v", err)
+	}
+}

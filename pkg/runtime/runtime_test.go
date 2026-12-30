@@ -26,6 +26,27 @@ import (
 const envFakeACP = "IANUS_RUNTIME_TEST_FAKE_ACP"
 
 func TestMain(m *testing.M) {
+	switch invokedStem() {
+	case fakeACPBinName:
+		runFakeACP()
+		os.Exit(0)
+	case fakeGeminiBinName:
+		recordGeminiLaunch()
+		runFakeACP()
+		os.Exit(0)
+	case fakeClaudeACPBinName:
+		runFakeClaudeACPInit()
+		os.Exit(0)
+	case fakeCodex25BinName:
+		runFakeCodex(25)
+		os.Exit(0)
+	case fakeCodex100BinName:
+		runFakeCodex(100)
+		os.Exit(0)
+	case fakeCodex99BinName:
+		runFakeCodex(99)
+		os.Exit(0)
+	}
 	if os.Getenv(envFakeACP) == "1" {
 		runFakeACP()
 		os.Exit(0)
@@ -111,6 +132,12 @@ func runFakeACP() {
 						},
 					})
 				}
+			} else if strings.Contains(prompt, "HEADERLESS_429") {
+				write(map[string]any{
+					"jsonrpc": "2.0", "id": msg.ID,
+					"error": map[string]any{"code": -32000, "message": "HTTP 429 rate limit exceeded"},
+				})
+				continue
 			} else if strings.Contains(prompt, "WAIT_CANCEL") {
 				write(map[string]any{
 					"jsonrpc": "2.0", "method": "session/update",
@@ -173,16 +200,7 @@ func extractPromptText(params map[string]any) string {
 
 func newFakeWrapper(t *testing.T) string {
 	t.Helper()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	script := filepath.Join(t.TempDir(), "fake-agy.sh")
-	body := "#!/bin/sh\n" + envFakeACP + "=1 exec \"" + exe + "\" \"$@\"\n"
-	if err := os.WriteFile(script, []byte(body), 0o700); err != nil { //nolint:gosec // executable test wrapper script
-		t.Fatalf("write wrapper: %v", err)
-	}
-	return script
+	return linkOrCopyTestBinary(t, t.TempDir(), fakeACPBinName)
 }
 
 func TestRuntimeEndToEndApprovalCancelAndReplay(t *testing.T) {
@@ -397,16 +415,8 @@ func TestRuntimeGeminiClaudeACPOptInAndForkE2E(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	captureFile := filepath.Join(t.TempDir(), "gemini-launch.txt")
-	geminiWrapper := filepath.Join(t.TempDir(), "fake-gemini.sh")
-	geminiBody := "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$GEMINI_CLI_HOME\" > \"" + captureFile + "\"\n" + envFakeACP + "=1 exec \"" + exe + "\" \"$@\"\n"
-	if err := os.WriteFile(geminiWrapper, []byte(geminiBody), 0o700); err != nil { //nolint:gosec // executable test wrapper script
-		t.Fatalf("write gemini wrapper: %v", err)
-	}
+	geminiWrapper := linkOrCopyTestBinary(t, t.TempDir(), fakeGeminiBinName)
+	captureFile := geminiWrapper + ".capture"
 	claudeACPWrapper := newFakeWrapper(t)
 
 	home := t.TempDir()
