@@ -290,5 +290,9 @@ func (p *Pool) List() []ServerSnapshot {
 }
 
 func (p *Pool) allocServerID() string {
-	return fmt.Sprintf("srv-%d", p.nextID.Add(1))
+	prefix := p.cfg.IDPrefix
+	if prefix == "" {
+		prefix = "srv"
+	}
+	return fmt.Sprintf("%s-%d", prefix, p.nextID.Add(1))
 }

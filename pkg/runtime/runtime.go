@@ -1,25 +1,199 @@
-// Package runtime exposes the public headless Go SDK surface for ianus-go.
 package runtime
 
 import (
-	"github.com/xiaolai/ianus-go/pkg/rpc"
-	"github.com/xiaolai/ianus-go/pkg/state"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/xiaolai/ianus-go/pkg/account"
+	"github.com/xiaolai/ianus-go/pkg/activity"
+	"github.com/xiaolai/ianus-go/pkg/approval"
+	"github.com/xiaolai/ianus-go/pkg/dialect"
+	"github.com/xiaolai/ianus-go/pkg/journal"
+	"github.com/xiaolai/ianus-go/pkg/proc"
 )
 
-// Version identifies the current ianus-go runtime development version.
-const Version = "0.0.1-dev"
+// Runtime composes all ianus-go subsystems behind one public headless SDK facade.
+type Runtime struct {
+	cfg           Config
+	store         *journal.Store
+	redactor      *activity.Redactor
+	bus           *activity.Bus
+	accounts      *account.Manager
+	approvals     *approval.Router
+	leases        *journalLeaseStore
+	pool          *proc.Pool
+	registry      *dialect.Registry
+	startupReport journal.ReconcileReport
 
-// Config configures the ianus-go runtime.
-type Config struct {
-	MaxFrameBytes int
-	MaxJSONDepth  int
-	Clock         state.Clock
+	publishMu     sync.Mutex
+	mu            sync.Mutex
+	closed        bool
+	servers       map[string]*attachedServer
+	serversByKey  map[proc.ServerKey]*attachedServer
+	turns         map[string]*activeTurn
+	nextSessionID atomic.Uint64
+	nextTurnID    atomic.Uint64
+	nextAprID     atomic.Uint64
 }
 
-// DefaultConfig returns safe default runtime settings.
-func DefaultConfig() Config {
-	return Config{
-		MaxFrameBytes: rpc.DefaultMaxFrameBytes,
-		MaxJSONDepth:  rpc.DefaultMaxJSONDepth,
+// Open initializes the SQLite journal, redactor, bus, account manager, approval
+// router, warm process pool, dialect registry, and runs startup crash recovery.
+func Open(ctx context.Context, cfg Config) (*Runtime, error) {
+	cfg = normalizeConfig(cfg)
+	if cfg.HomeDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("runtime: resolve home dir: %w", err)
+		}
+		cfg.HomeDir = filepath.Join(home, ".codices")
 	}
+	if cfg.DBPath == "" {
+		cfg.DBPath = filepath.Join(cfg.HomeDir, defaultDBFileName)
+	}
+
+	redactor := activity.NewRedactor()
+	store, err := journal.Open(cfg.DBPath, journal.Options{ //nolint:contextcheck // journal.Open does not take a context
+		Clock:  cfg.Clock,
+		Redact: redactor.RedactText,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	rt := &Runtime{
+		cfg:          cfg,
+		store:        store,
+		redactor:     redactor,
+		bus:          activity.NewBus(activity.BusConfig{BufferSize: cfg.BusBufferSize, Redactor: redactor}),
+		accounts:     account.NewManager(account.Config{HomeRoot: cfg.HomeDir, GOOS: cfg.GOOS, AgyAppDataRel: cfg.AgyAppDataRel, PathEnv: cfg.PathEnv}, &journalAccountStore{store: store}, redactor),
+		approvals:    approval.NewRouter(cfg.Clock),
+		leases:       newJournalLeaseStore(store, cfg.Clock),
+		registry:     cfg.Registry,
+		servers:      make(map[string]*attachedServer),
+		serversByKey: make(map[proc.ServerKey]*attachedServer),
+		turns:        make(map[string]*activeTurn),
+	}
+	rt.pool = proc.NewPool(proc.PoolConfig{
+		IDPrefix:   fmt.Sprintf("srv-%d", time.Now().UTC().UnixNano()),
+		Backoff:    cfg.Backoff,
+		KillGrace:  cfg.KillGrace,
+		StderrCap:  cfg.StderrCap,
+		Clock:      cfg.Clock,
+		Redactor:   redactor,
+		RedactFunc: redactor.RedactText,
+		LeaseStore: rt.leases,
+		OnState:    rt.handleServerState,
+		OnStderr:   rt.handleServerStderr,
+	})
+
+	report, err := rt.ReconcileStartup(ctx)
+	if err != nil {
+		rt.bus.Close()
+		_ = store.Close()
+		return nil, err
+	}
+	rt.startupReport = report
+	return rt, nil
+}
+
+// ReconcileStartup seals dead in-flight turns as Lost and releases stale leases.
+func (rt *Runtime) ReconcileStartup(ctx context.Context) (journal.ReconcileReport, error) {
+	rt.publishMu.Lock()
+	defer rt.publishMu.Unlock()
+	return rt.store.ReconcileCrash(ctx, proc.IsSameProcessAlive, rt.publishCommitted)
+}
+
+// StartupReport returns the crash reconciliation report captured during Open.
+func (rt *Runtime) StartupReport() journal.ReconcileReport { return rt.startupReport }
+
+// RegisterAccount validates and persists an account, storing any opt-in
+// BackendEnv strictly in memory with immediate redactor registration.
+func (rt *Runtime) RegisterAccount(ctx context.Context, req RegisterAccountRequest) (account.Account, error) {
+	return rt.registerAccount(ctx, req)
+}
+
+// StartServer resolves an admitted account, starts (or reuses) its warm
+// subprocess via proc.Pool, attaches the provider dialect, and runs Initialize.
+func (rt *Runtime) StartServer(ctx context.Context, accountID string, opts ServerOptions) (ServerInfo, error) {
+	return rt.startServer(ctx, accountID, opts)
+}
+
+// ServerClient exposes the underlying dialect.SessionClient for a live server.
+func (rt *Runtime) ServerClient(serverID string) (dialect.SessionClient, bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	att, ok := rt.servers[serverID]
+	if !ok {
+		return nil, false
+	}
+	return att.client, true
+}
+
+// OpenSession opens or resumes a logical session and persists it in SQLite.
+func (rt *Runtime) OpenSession(ctx context.Context, req OpenSessionRequest) (Session, error) {
+	return rt.openSession(ctx, req)
+}
+
+// RunTurn executes a deduplicated, generation-fenced turn on an open session.
+func (rt *Runtime) RunTurn(ctx context.Context, req RunTurnRequest) (TurnResult, error) {
+	return rt.runTurn(ctx, req)
+}
+
+// CancelTurn transitions an active turn to Interrupting, fails pending approvals,
+// and forwards the cancel RPC/notification to the attached dialect client.
+func (rt *Runtime) CancelTurn(ctx context.Context, turnID string) error {
+	return rt.cancelTurn(ctx, turnID)
+}
+
+// ResolveApproval resolves an owner-bound pending approval ticket.
+func (rt *Runtime) ResolveApproval(approvalID string, owner approval.CallerOwner, dec approval.Decision) error {
+	return rt.approvals.Resolve(approvalID, owner, dec)
+}
+
+// Subscribe registers a live non-blocking Activity Bus subscriber.
+func (rt *Runtime) Subscribe(filter activity.Filter) *activity.Subscription {
+	return rt.bus.Subscribe(filter, rt.cfg.BusBufferSize)
+}
+
+// SubscribeFrom replays committed SQLite envelopes after afterSeq without gaps
+// and returns a live subscription covering subsequent events.
+func (rt *Runtime) SubscribeFrom(ctx context.Context, afterSeq int64, filter activity.Filter) ([]activity.Envelope, *activity.Subscription, error) {
+	return rt.subscribeFrom(ctx, afterSeq, filter)
+}
+
+// ListServers returns snapshots of all currently attached servers.
+func (rt *Runtime) ListServers() []ServerInfo {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]ServerInfo, 0, len(rt.servers))
+	for _, att := range rt.servers {
+		out = append(out, snapshotServer(att))
+	}
+	return out
+}
+
+// ListAccounts returns persisted accounts (empty provider returns all).
+func (rt *Runtime) ListAccounts(ctx context.Context, provider account.Provider) ([]account.Account, error) {
+	return (&journalAccountStore{store: rt.store}).ListAccounts(ctx, provider)
+}
+
+// ListPendingApprovals returns unresolved approval requests matching filter.
+func (rt *Runtime) ListPendingApprovals(filter approval.Filter) []approval.PendingRequest {
+	return rt.approvals.Pending(filter)
+}
+
+// Doctor returns runtime health, active leases, capability matrix, and binaries.
+func (rt *Runtime) Doctor(ctx context.Context) (DoctorReport, error) {
+	return rt.buildDoctorReport(ctx)
+}
+
+// Close fails pending approvals, stops all managed servers and dialect clients,
+// cleans temporary socket dirs, and closes the Activity Bus and SQLite journal.
+func (rt *Runtime) Close(ctx context.Context) error {
+	return rt.closeRuntime(ctx)
 }
