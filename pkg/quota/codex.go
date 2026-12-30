@@ -17,7 +17,7 @@ import (
 
 const (
 	codexProbeClientName    = "ianus_go_probe"
-	codexProbeClientVersion = "1.0.1"
+	codexProbeClientVersion = "1.1.0"
 	codexMaxModelPages      = 20
 	codexKillGrace          = 500 * time.Millisecond
 )

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -548,9 +549,17 @@ func TestLiveCodexNativeTurn(t *testing.T) {
 }
 
 func TestLiveAgyNativeTurn(t *testing.T) {
-	bin := "/Users/joker/.local/bin/agy"
-	if info, err := os.Stat(bin); err != nil || info.Mode()&0o111 == 0 {
-		bin = requireBinary(t, "agy")
+	bin, err := exec.LookPath("agy")
+	if err != nil {
+		if home, hErr := os.UserHomeDir(); hErr == nil {
+			cand := filepath.Join(home, ".local", "bin", "agy")
+			if info, sErr := os.Stat(cand); sErr == nil && info.Mode()&0o111 != 0 {
+				bin = cand
+			}
+		}
+		if bin == "" {
+			t.Fatalf("required live binary %q not found on PATH or ~/.local/bin/agy: %v", "agy", err)
+		}
 	}
 	runNativeLiveTurn(t, account.ProviderAgy, bin)
 }

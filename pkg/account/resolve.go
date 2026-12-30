@@ -79,6 +79,10 @@ func (m *Manager) resolveIsolated(acct Account, be BackendEnv, hasBE bool) (Reso
 }
 
 func (m *Manager) resolveIsolatedWithMode(acct Account, be BackendEnv, hasBE bool, createDirs bool) (ResolvedProfile, error) {
+	proxyEnv, proxySecrets, err := ResolveProxyEnv(m.cfg.Proxy, os.Environ())
+	if err != nil {
+		return ResolvedProfile{}, err
+	}
 	if acct.Provider == ProviderAgy {
 		if err := ValidateAgyAppDataRel(m.cfg.AgyAppDataRel); err != nil {
 			return ResolvedProfile{}, err
@@ -127,6 +131,13 @@ func (m *Manager) resolveIsolatedWithMode(acct Account, be BackendEnv, hasBE boo
 		bePtr = &be
 	}
 	env, secrets := buildIsolatedEnv(acct.Provider, layout, pathEnv, bePtr)
+	if len(proxyEnv) > 0 {
+		env = append(env, proxyEnv...)
+	}
+	if len(proxySecrets) > 0 {
+		secrets = append(secrets, proxySecrets...)
+		m.registerSecrets(proxySecrets)
+	}
 	rp := ResolvedProfile{
 		Account:           acct,
 		IsolationScope:    "isolated:" + acct.AccountID,

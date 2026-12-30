@@ -20,7 +20,7 @@ import (
 )
 
 // Version identifies the current ianus-go runtime release version.
-const Version = "1.0.1"
+const Version = "1.1.0"
 
 const (
 	defaultBusBufferSize = 256
@@ -53,6 +53,7 @@ type Config struct {
 	GOOS                 string
 	AgyAppDataRel        string
 	PathEnv              string
+	Proxy                account.ProxyConfig
 	Registry             *dialect.Registry
 	BinaryOverrides      map[account.Provider]string
 	QuotaRunner          quota.Runner

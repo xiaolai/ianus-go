@@ -60,6 +60,9 @@ type Runtime struct {
 // router, warm process pool, dialect registry, and runs startup crash recovery.
 func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 	cfg = normalizeConfig(cfg)
+	if err := account.ValidateProxyConfig(cfg.Proxy); err != nil {
+		return nil, err
+	}
 	if cfg.HomeDir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -95,7 +98,7 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		store:            store,
 		redactor:         redactor,
 		bus:              activity.NewBus(activity.BusConfig{BufferSize: cfg.BusBufferSize, Redactor: redactor}),
-		accounts:         account.NewManager(account.Config{HomeRoot: cfg.HomeDir, GOOS: cfg.GOOS, AgyAppDataRel: cfg.AgyAppDataRel, PathEnv: cfg.PathEnv}, &journalAccountStore{store: store}, redactor),
+		accounts:         account.NewManager(account.Config{HomeRoot: cfg.HomeDir, GOOS: cfg.GOOS, AgyAppDataRel: cfg.AgyAppDataRel, PathEnv: cfg.PathEnv, Proxy: cfg.Proxy}, &journalAccountStore{store: store}, redactor),
 		approvals:        approval.NewRouter(cfg.Clock),
 		leases:           newJournalLeaseStore(store, cfg.Clock),
 		registry:         cfg.Registry,

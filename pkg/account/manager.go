@@ -29,12 +29,14 @@ func NewManager(cfg Config, store Store, redactor SecretRegistrar) *Manager {
 	if cfg.AgyAppDataRel == "" {
 		cfg.AgyAppDataRel = DefaultAgyAppDataRel
 	}
-	return &Manager{
+	m := &Manager{
 		cfg:         cfg,
 		store:       store,
 		redactor:    redactor,
 		backendEnvs: make(map[string]BackendEnv),
 	}
+	m.registerSecrets(extractProxySecrets(cfg.Proxy))
+	return m
 }
 
 // RegisterBackendEnv stores operator-supplied endpoint/auth overrides strictly

@@ -56,7 +56,7 @@ func resolveDaemonSocket(socketFlag, home string) (string, error) {
 func cmdDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(fs.Output(), "usage: ianus daemon [--socket <path>] [--db <path>] [--home <dir>] [--mode isolated|native] [--json]")
+		_, _ = fmt.Fprintln(fs.Output(), "usage: ianus daemon [--socket <path>] [--db <path>] [--home <dir>] [--mode isolated|native] [--inherit-proxy] [--proxy <url>] [--json]")
 		_, _ = fmt.Fprintln(fs.Output(), "serves owner-only local IPC (AF_UNIX on Unix; owner-SID Named Pipe on Windows; fail-closed elsewhere) until SIGINT/SIGTERM")
 		fs.PrintDefaults()
 	}
@@ -65,11 +65,17 @@ func cmdDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	home := fs.String("home", "", "runtime home directory (default $HOME/.codices)")
 	mode := fs.String("mode", "isolated", "default isolation mode: isolated|native")
 	asJSON := fs.Bool("json", false, "emit JSON readiness output")
+	var pf proxyFlags
+	pf.register(fs)
 	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return &exitCodeError{code: 2, err: fmt.Errorf("daemon accepts no positional arguments")}
+	}
+	proxyCfg, err := pf.validatedConfig()
+	if err != nil {
+		return &exitCodeError{code: 2, err: err}
 	}
 	isoMode, err := parseIsolationMode(*mode)
 	if err != nil {
@@ -102,6 +108,7 @@ func cmdDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = resolvedHome
 	cfg.DBPath = dbPath
+	cfg.Proxy = proxyCfg
 	rt, err := runtime.Open(ctx, cfg)
 	if err != nil {
 		return err

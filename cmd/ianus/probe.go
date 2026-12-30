@@ -53,12 +53,18 @@ func cmdProbeWithRunner(ctx context.Context, args []string, runner quota.Runner,
 	gravitasURL := fs.String("gravitas-url", "", "loopback-only Gravitas base URL override (default http://127.0.0.1:8787)")
 	gravitasTokenFile := fs.String("gravitas-token-file", "", "explicit Gravitas bearer token file path")
 	asJSON := fs.Bool("json", false, "emit []quota.Observation JSON")
+	var pf proxyFlags
+	pf.register(fs)
 
 	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return &exitCodeError{code: 2, err: fmt.Errorf("probe accepts no positional arguments")}
+	}
+	proxyCfg, pErr := pf.validatedConfig()
+	if pErr != nil {
+		return &exitCodeError{code: 2, err: pErr}
 	}
 	if strings.TrimSpace(*gravitasURL) != "" {
 		if _, err := plugins.RequireLoopbackURL(*gravitasURL); err != nil {
@@ -122,15 +128,15 @@ func cmdProbeWithRunner(ctx context.Context, args []string, runner quota.Runner,
 	)
 	switch {
 	case strings.TrimSpace(*acctID) != "":
-		obs, modes, err = probeSingleAccount(ctx, *home, strings.TrimSpace(*acctID), filterProvider, filterMode, *cached, opts, runner)
+		obs, modes, err = probeSingleAccount(ctx, *home, strings.TrimSpace(*acctID), filterProvider, filterMode, *cached, opts, runner, proxyCfg)
 	case filterMode != nil && *filterMode == state.IsolationNative:
 		var resolvedHome string
 		resolvedHome, err = resolveRuntimeHome(*home)
 		if err == nil {
-			obs, modes, err = probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner)
+			obs, modes, err = probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner, proxyCfg)
 		}
 	default:
-		obs, modes, err = probeHomeOrFallback(ctx, *home, filterProvider, filterMode, *cached, opts, runner)
+		obs, modes, err = probeHomeOrFallback(ctx, *home, filterProvider, filterMode, *cached, opts, runner, proxyCfg)
 	}
 	if err != nil {
 		return err
@@ -186,24 +192,13 @@ func resolveRuntimeHome(home string) (string, error) {
 	return filepath.Join(uHome, ".codices"), nil
 }
 
-func openProbeRuntime(ctx context.Context, home string, readOnly bool, runner quota.Runner) (*runtime.Runtime, error) {
+func openProbeRuntime(ctx context.Context, home string, readOnly bool, runner quota.Runner, proxy account.ProxyConfig) (*runtime.Runtime, error) {
 	cfg := runtime.DefaultConfig()
-	cfg.HomeDir = home
-	cfg.ReadOnly = readOnly
-	cfg.SkipStartupReconcile = readOnly
-	cfg.QuotaRunner = runner
+	cfg.HomeDir, cfg.ReadOnly, cfg.SkipStartupReconcile, cfg.QuotaRunner, cfg.Proxy = home, readOnly, readOnly, runner, proxy
 	return runtime.Open(ctx, cfg)
 }
 
-func probeSingleAccount(
-	ctx context.Context,
-	home, acctID string,
-	filterProvider account.Provider,
-	filterMode *state.IsolationMode,
-	cached bool,
-	opts runtime.ProbeOptions,
-	runner quota.Runner,
-) ([]quota.Observation, map[string]string, error) {
+func probeSingleAccount(ctx context.Context, home, acctID string, filterProvider account.Provider, filterMode *state.IsolationMode, cached bool, opts runtime.ProbeOptions, runner quota.Runner, proxy account.ProxyConfig) ([]quota.Observation, map[string]string, error) {
 	resolvedHome, err := resolveRuntimeHome(home)
 	if err != nil {
 		return nil, nil, err
@@ -218,7 +213,7 @@ func probeSingleAccount(
 			return nil, nil, err
 		}
 	}
-	rt, err := openProbeRuntime(ctx, resolvedHome, readOnly, runner)
+	rt, err := openProbeRuntime(ctx, resolvedHome, readOnly, runner, proxy)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -261,15 +256,7 @@ func probeSingleAccount(
 	return []quota.Observation{o}, modes, nil
 }
 
-func probeHomeOrFallback(
-	ctx context.Context,
-	home string,
-	filterProvider account.Provider,
-	filterMode *state.IsolationMode,
-	cached bool,
-	opts runtime.ProbeOptions,
-	runner quota.Runner,
-) ([]quota.Observation, map[string]string, error) {
+func probeHomeOrFallback(ctx context.Context, home string, filterProvider account.Provider, filterMode *state.IsolationMode, cached bool, opts runtime.ProbeOptions, runner quota.Runner, proxy account.ProxyConfig) ([]quota.Observation, map[string]string, error) {
 	resolvedHome, err := resolveRuntimeHome(home)
 	if err != nil {
 		return nil, nil, err
@@ -280,12 +267,12 @@ func probeHomeOrFallback(
 			if cached || (filterMode != nil && *filterMode == state.IsolationIsolated) {
 				return []quota.Observation{}, map[string]string{}, nil
 			}
-			return probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner)
+			return probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner, proxy)
 		}
 		return nil, nil, err
 	}
 
-	rt, err := openProbeRuntime(ctx, resolvedHome, cached || opts.NoPersist, runner)
+	rt, err := openProbeRuntime(ctx, resolvedHome, cached || opts.NoPersist, runner, proxy)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -308,7 +295,7 @@ func probeHomeOrFallback(
 		if cached || (filterMode != nil && *filterMode == state.IsolationIsolated) {
 			return []quota.Observation{}, modes, nil
 		}
-		return probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner)
+		return probeEphemeralNative(ctx, resolvedHome, filterProvider, opts, runner, proxy)
 	}
 
 	if cached {
@@ -347,7 +334,7 @@ func probeHomeOrFallback(
 	return out, modes, errors.Join(errs...)
 }
 
-func probeEphemeralNative(ctx context.Context, lockHome string, filterProvider account.Provider, opts runtime.ProbeOptions, runner quota.Runner) ([]quota.Observation, map[string]string, error) {
+func probeEphemeralNative(ctx context.Context, lockHome string, filterProvider account.Provider, opts runtime.ProbeOptions, runner quota.Runner, proxy account.ProxyConfig) ([]quota.Observation, map[string]string, error) {
 	tmpDir, err := os.MkdirTemp("", "ianus-probe-ro-*")
 	if err != nil {
 		return nil, nil, err
@@ -360,6 +347,7 @@ func probeEphemeralNative(ctx context.Context, lockHome string, filterProvider a
 	cfg.AgyLockPath = filepath.Join(lockHome, "locks", "agy-auth.lock")
 	cfg.SkipStartupReconcile = true
 	cfg.QuotaRunner = runner
+	cfg.Proxy = proxy
 	rt, err := runtime.Open(ctx, cfg)
 	if err != nil {
 		return nil, nil, err

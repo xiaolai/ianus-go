@@ -99,9 +99,14 @@ func closeRuntime(ctx context.Context, rt *runtime.Runtime) {
 }
 
 func openRuntime(ctx context.Context, home string, readOnly bool) (*runtime.Runtime, error) {
+	return openRuntimeWithProxy(ctx, home, readOnly, account.ProxyConfig{})
+}
+
+func openRuntimeWithProxy(ctx context.Context, home string, readOnly bool, proxy account.ProxyConfig) (*runtime.Runtime, error) {
 	cfg := runtime.DefaultConfig()
 	cfg.HomeDir = home
 	cfg.SkipStartupReconcile = readOnly
+	cfg.Proxy = proxy
 	return runtime.Open(ctx, cfg)
 }
 
@@ -117,8 +122,17 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	model := fs.String("model", "", "model override")
 	binary := fs.String("binary", "", "binary path override")
 	asJSON := fs.Bool("json", false, "emit JSON output")
+	var pf proxyFlags
+	pf.register(fs)
 	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
+	}
+	proxyCfg, err := pf.validatedConfig()
+	if err != nil {
+		return &exitCodeError{code: 2, err: err}
+	}
+	if pf.enabled() && strings.TrimSpace(*socketFlag) != "" {
+		return &exitCodeError{code: 2, err: fmt.Errorf("cannot combine --proxy/--inherit-proxy with --socket; configure proxy flags on ianus daemon")}
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if prompt == "" {
@@ -172,23 +186,25 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		defer func() { _ = cli.Close() }()
 		return runTurnViaDaemon(ctx, cli, ipcReq, *asJSON, stdout)
 	}
-	defSock := defaultDaemonSocket(resolvedHome)
-	if len(defSock) <= ipc.MaxSocketPathBytes {
-		if _, statErr := os.Lstat(defSock); statErr == nil {
-			if cli, dErr := ipc.Dial(ctx, defSock, ipc.WithDialTimeout(500*time.Millisecond)); dErr == nil {
-				pingCtx, pingCancel := context.WithTimeout(ctx, time.Second)
-				_, pErr := cli.Ping(pingCtx)
-				pingCancel()
-				if pErr == nil {
-					defer func() { _ = cli.Close() }()
-					return runTurnViaDaemon(ctx, cli, ipcReq, *asJSON, stdout)
+	if !pf.enabled() {
+		defSock := defaultDaemonSocket(resolvedHome)
+		if len(defSock) <= ipc.MaxSocketPathBytes {
+			if _, statErr := os.Lstat(defSock); statErr == nil {
+				if cli, dErr := ipc.Dial(ctx, defSock, ipc.WithDialTimeout(500*time.Millisecond)); dErr == nil {
+					pingCtx, pingCancel := context.WithTimeout(ctx, time.Second)
+					_, pErr := cli.Ping(pingCtx)
+					pingCancel()
+					if pErr == nil {
+						defer func() { _ = cli.Close() }()
+						return runTurnViaDaemon(ctx, cli, ipcReq, *asJSON, stdout)
+					}
+					_ = cli.Close()
 				}
-				_ = cli.Close()
 			}
 		}
 	}
 
-	rt, err := openRuntime(ctx, resolvedHome, false)
+	rt, err := openRuntimeWithProxy(ctx, resolvedHome, false, proxyCfg)
 	if err != nil {
 		return err
 	}

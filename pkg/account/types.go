@@ -316,12 +316,24 @@ type Store interface {
 	HasActiveNativeSlot(ctx context.Context, provider Provider, excludeAccountID string) (bool, error)
 }
 
+// ProxyConfig configures explicit outbound proxy variables for isolated
+// accounts. A zero ProxyConfig preserves the hermetic isolated default (no
+// proxy variables injected or inherited).
+type ProxyConfig struct {
+	InheritHost bool
+	HTTPProxy   string
+	HTTPSProxy  string
+	ALLProxy    string
+	NoProxy     string
+}
+
 // Config configures Manager.
 type Config struct {
 	HomeRoot      string // default filepath.Join(userHome, ".codices"); t.TempDir() in tests
 	GOOS          string // default runtime.GOOS
 	AgyAppDataRel string // optional relative dir name for agy (default "antigravity-cli")
 	PathEnv       string // optional PATH override for isolated child Env
+	Proxy         ProxyConfig
 }
 
 var (
@@ -332,6 +344,7 @@ var (
 	ErrInvalidAgyAppDataDir      = errors.New("account: agy --app-data-dir must be a clean relative path")
 	ErrSocketPathTooLong         = errors.New("account: unix socket path exceeds 103-byte sun_path limit")
 	ErrInvalidBackendEnv         = errors.New("account: invalid backend env configuration")
+	ErrInvalidProxyConfig        = errors.New("account: invalid proxy configuration")
 	ErrBackendEnvNativeForbidden = errors.New("account: backend env overrides are forbidden in native mode")
 	ErrBackendEnvProvider        = errors.New("account: backend env overrides are supported only for claude")
 	ErrIdentityMismatch          = errors.New("account: identity or backend_env_ref mismatch")

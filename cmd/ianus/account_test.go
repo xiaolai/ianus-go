@@ -359,7 +359,7 @@ func TestProbeGravitasLoopbackAndValidation(t *testing.T) {
 	}
 
 	// Keep runtime import used for version sanity.
-	if runtime.Version != "1.0.1" {
-		t.Fatalf("runtime.Version = %q, want 1.0.1", runtime.Version)
+	if runtime.Version != "1.1.0" {
+		t.Fatalf("runtime.Version = %q, want 1.1.0", runtime.Version)
 	}
 }
