@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	gosync "sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/activity"
@@ -462,5 +465,162 @@ func TestSyncProviderGeminiAllowlist(t *testing.T) {
 	}
 	if it := findItem(t, res.Items, "cache"); it.Action != sync.ActionSkipPolicy {
 		t.Fatalf("cache = %+v, want skip_policy", it)
+	}
+}
+
+type lockedMemCheckpoints struct {
+	mu          gosync.Mutex
+	data        map[string]sync.Checkpoint
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	entered     chan struct{}
+	enteredOnce gosync.Once
+	release     <-chan struct{}
+	delay       time.Duration
+}
+
+func (m *lockedMemCheckpoints) recordEnter() {
+	cur := m.inFlight.Add(1)
+	for {
+		prev := m.maxInFlight.Load()
+		if cur <= prev || m.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	if m.entered != nil {
+		m.enteredOnce.Do(func() { close(m.entered) })
+	}
+}
+
+func (m *lockedMemCheckpoints) GetCheckpoint(_ context.Context, id string) (sync.Checkpoint, bool, error) {
+	m.recordEnter()
+	defer m.inFlight.Add(-1)
+	if m.release != nil {
+		<-m.release
+	}
+	if m.delay > 0 {
+		time.Sleep(m.delay)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp, ok := m.data[id]
+	return cp, ok, nil
+}
+
+func (m *lockedMemCheckpoints) SaveCheckpoint(_ context.Context, cp sync.Checkpoint) error {
+	m.recordEnter()
+	defer m.inFlight.Add(-1)
+	if m.delay > 0 {
+		time.Sleep(m.delay)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data[cp.CheckpointID] = cp
+	return nil
+}
+
+func TestSyncConcurrentSerializationAndLockLocation(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	nativeDir := filepath.Join(root, "native-codex")
+	homeRoot := filepath.Join(root, "home")
+
+	writeFile(t, filepath.Join(nativeDir, "AGENTS.md"), "# concurrent\n", 0o644)
+	writeFile(t, filepath.Join(nativeDir, "config.toml"), "model = \"gpt-5\"\n", 0o644)
+
+	cps := &lockedMemCheckpoints{
+		data:  make(map[string]sync.Checkpoint),
+		delay: 25 * time.Millisecond,
+	}
+	req := sync.Request{
+		Provider:    account.ProviderCodex,
+		AccountID:   "acct-serial",
+		NativeDir:   nativeDir,
+		HomeRoot:    homeRoot,
+		Checkpoints: cps,
+	}
+
+	const workers = 4
+	results := make([]sync.Result, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	var wg gosync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = sync.Sync(ctx, req)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	totalCopied := 0
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v (res=%+v)", i, errs[i], results[i])
+		}
+		totalCopied += results[i].Copied
+	}
+	if totalCopied != 2 {
+		t.Fatalf("totalCopied = %d, want exactly 2 (results=%+v)", totalCopied, results)
+	}
+	if got := cps.maxInFlight.Load(); got != 1 {
+		t.Fatalf("concurrent Sync overlap detected: maxInFlight = %d, want 1", got)
+	}
+
+	// Verify lockfile resides under <homeRoot>/run/ with 0o700 dir / 0o600 file
+	// and never pollutes <homeRoot>/engines/<provider>/<accountID>/.
+	runDir := filepath.Join(homeRoot, "run")
+	lockPath := filepath.Join(runDir, "sync-codex-acct-serial.lock")
+	if info, err := os.Stat(runDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("runDir perm = %v (err=%v), want 0700", info, err)
+	}
+	if info, err := os.Stat(lockPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("lockPath perm = %v (err=%v), want 0600", info, err)
+	}
+	destRoot := filepath.Join(homeRoot, "engines", string(account.ProviderCodex), "acct-serial")
+	entries, err := os.ReadDir(destRoot)
+	if err != nil {
+		t.Fatalf("ReadDir destRoot: %v", err)
+	}
+	for _, de := range entries {
+		if strings.HasSuffix(de.Name(), ".lock") || strings.HasPrefix(de.Name(), ".ianus-stage-") {
+			t.Fatalf("unexpected control/stage file in destRoot: %s", de.Name())
+		}
+	}
+
+	// Verify context cancellation stops a blocked waiter promptly.
+	writeFile(t, filepath.Join(nativeDir, "AGENTS.md"), "# blocked\n", 0o644)
+	release := make(chan struct{})
+	holderCP := &lockedMemCheckpoints{
+		data:    cps.data,
+		entered: make(chan struct{}),
+		release: release,
+	}
+	holderReq := req
+	holderReq.Checkpoints = holderCP
+	holderDone := make(chan error, 1)
+	go func() {
+		_, hErr := sync.Sync(ctx, holderReq)
+		holderDone <- hErr
+	}()
+	select {
+	case <-holderCP.entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for lock holder entry")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, waitErr := sync.Sync(waitCtx, req)
+	close(release)
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("waiter err = %v, want context.DeadlineExceeded", waitErr)
+	}
+	if hErr := <-holderDone; hErr != nil {
+		t.Fatalf("holder Sync err: %v", hErr)
 	}
 }

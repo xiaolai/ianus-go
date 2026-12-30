@@ -926,3 +926,23 @@ func TestSubscribeLoopHoldsCursorOnPollError(t *testing.T) {
 		t.Fatalf("unexpected extra event after cancel: %+v", ev)
 	}
 }
+
+func TestWindowsDaemonPipeResolution(t *testing.T) {
+	home := `C:\Users\alice\.codices`
+	def := defaultDaemonSocketForOS("windows", home)
+	if !strings.HasPrefix(def, `\\.\pipe\ianus-`) || len(def) != len(`\\.\pipe\ianus-`)+8 {
+		t.Fatalf("defaultDaemonSocketForOS(windows) = %q, want \\\\.\\pipe\\ianus-<8hex>", def)
+	}
+	if got, err := resolveDaemonSocketForOS("windows", "", home); err != nil || got != def {
+		t.Fatalf("resolveDaemonSocketForOS(windows, empty) = (%q, %v), want %q", got, err, def)
+	}
+	custom := `\\.\pipe\MyCustomIanusPipe`
+	if got, err := resolveDaemonSocketForOS("windows", custom, home); err != nil || got != custom {
+		t.Fatalf("resolveDaemonSocketForOS(windows, custom) = (%q, %v), want verbatim %q", got, err, custom)
+	}
+	// Long pipe path must not be mangled by filepath.Abs.
+	longPipe := `\\.\pipe\` + strings.Repeat("p", 120)
+	if got, err := resolveDaemonSocketForOS("windows", longPipe, home); err != nil || got != longPipe {
+		t.Fatalf("resolveDaemonSocketForOS(windows, longPipe) = (%q, %v), want verbatim", got, err)
+	}
+}

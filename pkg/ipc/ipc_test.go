@@ -937,3 +937,71 @@ func TestTurnRunDisconnectAndConnReuse(t *testing.T) {
 		t.Fatalf("pipelined ping resp = %+v, want id=p1 ok", resp2)
 	}
 }
+
+func TestTurnRunPipelinedBytesThenDisconnectCancels(t *testing.T) {
+	entered := make(chan struct{})
+	canceled := make(chan error, 1)
+	var enterOnce sync.Once
+	var cancelOnce sync.Once
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	h := &fakeTurnHandler{
+		fakeHandler: &fakeHandler{},
+		runTurnFn: func(tCtx context.Context, _ RunTurnRequest) (RunTurnResult, error) {
+			enterOnce.Do(func() { close(entered) })
+			select {
+			case <-tCtx.Done():
+				cancelOnce.Do(func() { canceled <- tCtx.Err() })
+				return RunTurnResult{}, tCtx.Err()
+			case <-release:
+				return RunTurnResult{State: "completed"}, nil
+			}
+		},
+	}
+
+	sockPath := shortSocketPath(t, "tr-pipe-disc.sock")
+	startTestServer(t, ServerConfig{SocketPath: sockPath, Handler: h})
+
+	rawConn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	params, _ := json.Marshal(RunTurnRequest{Provider: "agy", Prompt: "blocked"})
+	if err := writeNDJSONFrame(rawConn, Request{ID: "t-pipe", Method: MethodTurnRun, Params: params}); err != nil {
+		_ = rawConn.Close()
+		t.Fatalf("write turn.run: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		_ = rawConn.Close()
+		t.Fatal("timed out waiting for RunTurn entry")
+	}
+
+	// Pipeline a runtime.ping frame while turn.run is blocked; must NOT cancel turn.run.
+	if err := writeNDJSONFrame(rawConn, Request{ID: "p-pipe", Method: MethodPing}); err != nil {
+		_ = rawConn.Close()
+		t.Fatalf("write pipelined ping: %v", err)
+	}
+	select {
+	case cErr := <-canceled:
+		_ = rawConn.Close()
+		t.Fatalf("pipelined ping prematurely canceled RunTurn: %v", cErr)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Now close client conn while the pipelined ping bytes are still unread in kernel buffer.
+	if err := rawConn.Close(); err != nil {
+		t.Fatalf("rawConn.Close: %v", err)
+	}
+	select {
+	case cErr := <-canceled:
+		if cErr == nil {
+			t.Fatal("expected non-nil ctx.Err() after pipelined disconnect")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RunTurn cancel after pipelined bytes + disconnect")
+	}
+}
