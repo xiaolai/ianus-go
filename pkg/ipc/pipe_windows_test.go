@@ -394,3 +394,108 @@ func TestWindowsNamedPipeSubscribeCancelAndListenClose(t *testing.T) {
 		t.Fatal("timed out waiting for server subscription context cancellation")
 	}
 }
+
+func TestWindowsNamedPipeFiniteSubscribeDrainBeforeClose(t *testing.T) {
+	ctx := context.Background()
+	pipe := testPipeName("subdrain")
+	const wantEvents = 5
+
+	startWinTestServer(t, ServerConfig{
+		SocketPath: pipe,
+		Handler: &winFakeHandler{
+			subscribeFn: func(_ context.Context, req SubscribeRequest) (<-chan Event, error) {
+				ch := make(chan Event, wantEvents)
+				for i := 1; i <= wantEvents; i++ {
+					ch <- Event{Seq: int64(i), Kind: "turn.delta", TurnID: req.TurnID, Redacted: true}
+				}
+				close(ch)
+				return ch, nil
+			},
+		},
+	})
+
+	rawConn, err := dialNamedPipeOwner(ctx, pipe, clientConfig{
+		maxFrameBytes: DefaultMaxFrameBytes,
+		maxJSONDepth:  DefaultMaxJSONDepth,
+		dialTimeout:   DefaultDialTimeout,
+	})
+	if err != nil {
+		t.Fatalf("dialNamedPipeOwner: %v", err)
+	}
+	defer func() { _ = rawConn.Close() }()
+
+	params, _ := json.Marshal(SubscribeRequest{TurnID: "turn-drain"})
+	if err := writeNDJSONFrame(rawConn, Request{ID: "sub-1", Method: MethodEventsSubscribe, Params: params}); err != nil {
+		t.Fatalf("writeNDJSONFrame: %v", err)
+	}
+
+	// Pause before the first read so the server finishes writing all events and
+	// Done: true into the pipe buffer before the client drains it.
+	time.Sleep(100 * time.Millisecond)
+
+	framer := NewFramer(rawConn, DefaultMaxFrameBytes, DefaultMaxJSONDepth)
+	var got []Event
+	var sawDone bool
+	for !sawDone {
+		raw, err := framer.ReadFrame()
+		if err != nil {
+			t.Fatalf("ReadFrame after pause (got %d events): %v", len(got), err)
+		}
+		var resp Response
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("Unmarshal frame: %v", err)
+		}
+		if resp.Error != nil {
+			t.Fatalf("unexpected RPC error: %+v", resp.Error)
+		}
+		if resp.Event != nil {
+			got = append(got, *resp.Event)
+		}
+		if resp.Done {
+			sawDone = true
+		}
+	}
+	if len(got) != wantEvents {
+		t.Fatalf("got %d events, want %d: %+v", len(got), wantEvents, got)
+	}
+	for i, ev := range got {
+		if ev.Seq != int64(i+1) {
+			t.Fatalf("event[%d].Seq = %d, want %d", i, ev.Seq, i+1)
+		}
+	}
+}
+
+func TestWindowsNamedPipeAcceptTransientNoDataRetry(t *testing.T) {
+	ctx := context.Background()
+	pipe := testPipeName("nodata")
+	startWinTestServer(t, ServerConfig{SocketPath: pipe, Handler: &winFakeHandler{}})
+
+	ptr, err := windows.UTF16PtrFromString(pipe)
+	if err != nil {
+		t.Fatalf("UTF16PtrFromString: %v", err)
+	}
+	for i := 0; i < 40; i++ {
+		h, cErr := windows.CreateFile(ptr, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED, 0)
+		if errors.Is(cErr, windows.ERROR_PIPE_BUSY) {
+			if wErr := waitNamedPipe(ptr, 500); wErr != nil {
+				t.Fatalf("iter %d waitNamedPipe: %v", i, wErr)
+			}
+			h, cErr = windows.CreateFile(ptr, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED, 0)
+		}
+		if cErr != nil {
+			t.Fatalf("iter %d CreateFile: %v", i, cErr)
+		}
+		closeWinHandle(h)
+	}
+
+	cli, err := Dial(ctx, pipe)
+	if err != nil {
+		t.Fatalf("Dial after rapid close burst: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	res, err := cli.Ping(ctx)
+	if err != nil || !res.OK {
+		t.Fatalf("Ping after rapid close burst = (%+v, %v)", res, err)
+	}
+}
