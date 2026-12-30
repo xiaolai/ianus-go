@@ -12,8 +12,10 @@ type Registry struct {
 
 // NewRegistry constructs an immutable Registry from dialects.
 // When multiple dialects share the same DialectID (for example, agy and grok
-// sharing DialectACP), byID retains the first-registered dialect. Use
-// ForProvider as the canonical lookup.
+// sharing DialectACP) or Provider (for example, claudestream-v1 and
+// claude-acp-v1 for ProviderClaude), byID and byProvider retain the
+// first-registered dialect. Use ForProviderDialect to select a specific
+// non-default dialect for a provider.
 func NewRegistry(dialects ...Dialect) *Registry {
 	r := &Registry{
 		byID:       make(map[DialectID]Dialect, len(dialects)),
@@ -27,15 +29,17 @@ func NewRegistry(dialects ...Dialect) *Registry {
 		if _, exists := r.byID[d.ID()]; !exists {
 			r.byID[d.ID()] = d
 		}
-		r.byProvider[d.Provider()] = d
+		if _, exists := r.byProvider[d.Provider()]; !exists {
+			r.byProvider[d.Provider()] = d
+		}
 		r.ordered = append(r.ordered, d)
 	}
 	return r
 }
 
 // Get returns the first dialect registered for id.
-// When multiple providers share a dialect ID, prefer ForProvider as the
-// canonical lookup.
+// When multiple providers share a dialect ID, prefer ForProvider or
+// ForProviderDialect as the canonical lookup.
 func (r *Registry) Get(id DialectID) (Dialect, bool) {
 	if r == nil {
 		return nil, false
@@ -44,13 +48,28 @@ func (r *Registry) Get(id DialectID) (Dialect, bool) {
 	return d, ok
 }
 
-// ForProvider is the canonical lookup returning the dialect registered for provider p.
+// ForProvider is the canonical lookup returning the default dialect registered
+// for provider p.
 func (r *Registry) ForProvider(p Provider) (Dialect, bool) {
 	if r == nil {
 		return nil, false
 	}
 	d, ok := r.byProvider[p]
 	return d, ok
+}
+
+// ForProviderDialect returns the registered dialect matching both provider p and
+// dialect id.
+func (r *Registry) ForProviderDialect(p Provider, id DialectID) (Dialect, bool) {
+	if r == nil {
+		return nil, false
+	}
+	for _, d := range r.ordered {
+		if d.Provider() == p && d.ID() == id {
+			return d, true
+		}
+	}
+	return nil, false
 }
 
 // List returns all registered dialects in registration order.

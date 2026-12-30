@@ -11,9 +11,10 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/rpc"
 )
 
-// Client drives one attached ACP v1 stdio connection (agy or grok).
+// Client drives one attached ACP v1 stdio connection.
 type Client struct {
 	provider   dialect.Provider
+	dialectID  dialect.DialectID
 	conn       *rpc.Conn
 	emitter    *dialect.Emitter
 	cb         dialect.Callbacks
@@ -26,6 +27,8 @@ type Client struct {
 	cancelMu        sync.Mutex
 	mu              sync.Mutex
 	closed          bool
+	initialized     bool
+	caps            dialect.Capabilities
 	sessions        map[string]string // nativeSessionID -> logical sessionID
 	activePrompts   map[string]*activePrompt
 	taintedSessions map[string]bool
@@ -35,12 +38,16 @@ type Client struct {
 	closeOnce       sync.Once
 }
 
-func newClient(provider dialect.Provider, tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOptions) *Client {
+func newClient(provider dialect.Provider, dialectID dialect.DialectID, tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOptions) *Client {
+	if dialectID == "" {
+		dialectID = dialect.DialectACP
+	}
 	name, ver := dialect.ClientIdentity(opts)
 	connCtx, cancel := context.WithCancel(context.Background())
 	c := &Client{
 		provider:        provider,
-		emitter:         dialect.NewEmitter(provider, dialect.DialectACP, cb, opts),
+		dialectID:       dialectID,
+		emitter:         dialect.NewEmitter(provider, dialectID, cb, opts),
 		cb:              cb,
 		clientName:      name,
 		clientVer:       ver,
@@ -110,6 +117,10 @@ func (c *Client) Initialize(ctx context.Context) (dialect.ServerInfo, error) {
 	}
 
 	caps := resp.normalizedCapabilities()
+	c.mu.Lock()
+	c.initialized = true
+	c.caps = caps
+	c.mu.Unlock()
 	return dialect.ServerInfo{
 		Name:            infoName,
 		Version:         infoVer,

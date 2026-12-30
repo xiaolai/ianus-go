@@ -69,8 +69,15 @@ func EmptyDoctorReport(cfg Config) DoctorReport {
 }
 
 func resolveDoctorBinaries(overrides map[account.Provider]string) map[string]string {
-	bins := make(map[string]string, 4)
-	for _, p := range []account.Provider{account.ProviderCodex, account.ProviderAgy, account.ProviderGrok, account.ProviderClaude} {
+	providers := []account.Provider{
+		account.ProviderCodex,
+		account.ProviderAgy,
+		account.ProviderGrok,
+		account.ProviderClaude,
+		account.ProviderGemini,
+	}
+	bins := make(map[string]string, len(providers))
+	for _, p := range providers {
 		name := string(p)
 		if override := overrides[p]; override != "" {
 			name = override

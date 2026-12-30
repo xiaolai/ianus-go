@@ -41,6 +41,7 @@ var scrubbedNativeEnvKeys = map[string]struct{}{
 	"CODEX_HOME":        {},
 	"CLAUDE_CONFIG_DIR": {},
 	"GROK_HOME":         {},
+	"GEMINI_CLI_HOME":   {},
 	"GEMINI_API_KEY":    {},
 	"GOOGLE_API_KEY":    {},
 	"XAI_API_KEY":       {},
@@ -206,6 +207,8 @@ func buildIsolatedEnv(p Provider, layout isolatedLayout, pathEnv string, be *Bac
 	case ProviderGrok:
 		// Dual isolation: grok unpacks ~113MB into $HOME/.grok/runtime even when GROK_HOME is set.
 		env = append(env, "GROK_HOME="+layout.vendorHome)
+	case ProviderGemini:
+		env = append(env, "GEMINI_CLI_HOME="+layout.vendorHome)
 	case ProviderClaude:
 		env = append(env, "CLAUDE_CONFIG_DIR="+layout.vendorHome)
 		if be != nil {
@@ -285,6 +288,8 @@ func (rp ResolvedProfile) LaunchArgs() ([]string, error) {
 			args = append(args, "--no-session-persistence", "--bare")
 		}
 		return args, nil
+	case ProviderGemini:
+		return []string{"--acp"}, nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedProvider, rp.Account.Provider)
 	}

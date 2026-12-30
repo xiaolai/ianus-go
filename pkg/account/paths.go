@@ -113,6 +113,8 @@ func vendorDirName(p Provider) (string, error) {
 		return "grok_home", nil
 	case ProviderClaude:
 		return "claude_config", nil
+	case ProviderGemini:
+		return "gemini_home", nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedProvider, p)
 	}
@@ -128,6 +130,8 @@ func nativeRelDir(p Provider) (string, error) {
 		return ".grok", nil
 	case ProviderClaude:
 		return ".claude", nil
+	case ProviderGemini:
+		return ".gemini", nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedProvider, p)
 	}

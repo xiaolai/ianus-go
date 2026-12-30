@@ -218,7 +218,7 @@ func mapStopReason(stopReason string) string {
 
 func hasCapabilityJSON(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("false"))
 }
 
 func (r InitializeResponse) normalizedCapabilities() dialect.Capabilities {

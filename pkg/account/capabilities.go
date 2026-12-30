@@ -32,6 +32,13 @@ var capabilityMatrix = []CapabilityEntry{
 		Notes:      "CLAUDE_CONFIG_DIR + HOME + --bare --no-session-persistence skips Keychain and /tmp/cc-socks/ (claude 2.1.358); native mode is single_slot_native.",
 	},
 	{
+		Provider:   ProviderGemini,
+		GOOS:       "darwin",
+		Capability: CapDirIsolated,
+		Status:     StatusUnverifiedOffline,
+		Notes:      "GEMINI_CLI_HOME=<profile_dir>/gemini_home + HOME isolated; not yet probed against a live gemini binary on macOS for Keychain leakage.",
+	},
+	{
 		Provider:   ProviderCodex,
 		GOOS:       "linux",
 		Capability: CapDirIsolated,
@@ -58,6 +65,13 @@ var capabilityMatrix = []CapabilityEntry{
 		Capability: CapDirIsolated,
 		Status:     StatusUnverifiedOffline,
 		Notes:      "Not probed on Linux in Wave 0 macOS recon; verify --bare isolation and zero DBus secret-service leakage.",
+	},
+	{
+		Provider:   ProviderGemini,
+		GOOS:       "linux",
+		Capability: CapDirIsolated,
+		Status:     StatusUnverifiedOffline,
+		Notes:      "Not probed on Linux; verify GEMINI_CLI_HOME+HOME isolation and zero DBus secret-service leakage before promoting to Supported.",
 	},
 }
 
@@ -115,7 +129,7 @@ func AllCapabilitiesFor(p Provider, goos string) []IsolationCapability {
 	}
 	caps := []IsolationCapability{CapDirIsolated}
 	switch p {
-	case ProviderCodex, ProviderAgy, ProviderGrok:
+	case ProviderCodex, ProviderAgy, ProviderGrok, ProviderGemini:
 		caps = append(caps, CapOSKeychainShared)
 	case ProviderClaude:
 		// --bare explicitly skips Keychain reads in isolated mode.
@@ -129,7 +143,7 @@ func DialectForProvider(p Provider) (string, bool) {
 	switch p {
 	case ProviderCodex:
 		return "codexapp-v1", true
-	case ProviderAgy, ProviderGrok:
+	case ProviderAgy, ProviderGrok, ProviderGemini:
 		return "acp-v1", true
 	case ProviderClaude:
 		return "claudestream-v1", true

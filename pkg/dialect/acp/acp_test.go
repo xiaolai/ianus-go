@@ -19,6 +19,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/xiaolai/ianus-go/internal/testserver"
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/dialect/acp"
@@ -27,6 +28,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if testserver.MaybeRunHelper() {
+		os.Exit(0)
+	}
 	goleak.VerifyTestMain(m)
 }
 

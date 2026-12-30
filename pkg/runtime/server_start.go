@@ -59,10 +59,10 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 	if err != nil {
 		return ServerInfo{}, err
 	}
-	d, ok := rt.registry.ForProvider(dialect.Provider(rp.Account.Provider))
-	if !ok {
+	d, err := rt.resolveDialect(rp.Account.Provider, opts.DialectOverride)
+	if err != nil {
 		_ = rp.CleanupGrokSock()
-		return ServerInfo{}, fmt.Errorf("%w: %s", ErrDialectNotFound, rp.Account.Provider)
+		return ServerInfo{}, err
 	}
 	key := proc.ServerKey{
 		Dialect:        string(d.ID()),
@@ -227,4 +227,27 @@ func (rt *Runtime) resolveAccountForStart(ctx context.Context, accountID string,
 	rt.accountEnvMu.RLock()
 	defer rt.accountEnvMu.RUnlock()
 	return rt.accounts.Resolve(ctx, accountID, expectedGen)
+}
+
+func (rt *Runtime) resolveDialect(provider account.Provider, override dialect.DialectID) (dialect.Dialect, error) {
+	p := dialect.Provider(provider)
+	if override != "" {
+		d, ok := rt.registry.ForProviderDialect(p, override)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s (dialect %q)", ErrDialectNotFound, provider, override)
+		}
+		return d, nil
+	}
+	if provider == account.ProviderClaude && rt.cfg.EnableClaudeACP {
+		d, ok := rt.registry.ForProviderDialect(dialect.ProviderClaude, dialect.DialectClaudeACP)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s (dialect %q)", ErrDialectNotFound, provider, dialect.DialectClaudeACP)
+		}
+		return d, nil
+	}
+	d, ok := rt.registry.ForProvider(p)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrDialectNotFound, provider)
+	}
+	return d, nil
 }

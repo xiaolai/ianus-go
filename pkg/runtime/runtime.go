@@ -34,24 +34,26 @@ type Runtime struct {
 	deepSeekClient *http.Client
 	startupReport  journal.ReconcileReport
 
-	accountEnvMu   sync.RWMutex
-	passiveMu      sync.Mutex
-	passiveClosed  bool
-	passiveCh      chan passiveQuotaSignal
-	passiveWG      sync.WaitGroup
-	startLocksMu   sync.Mutex
-	startLocks     map[proc.ServerKey]*startLockEntry
-	startWG        sync.WaitGroup
-	publishMu      sync.Mutex
-	mu             sync.Mutex
-	closed         bool
-	servers        map[string]*attachedServer
-	serversByKey   map[proc.ServerKey]*attachedServer
-	sessionDigests map[string]string
-	turns          map[string]*activeTurn
-	nextSessionID  atomic.Uint64
-	nextTurnID     atomic.Uint64
-	nextAprID      atomic.Uint64
+	accountEnvMu     sync.RWMutex
+	passiveMu        sync.Mutex
+	passiveClosed    bool
+	passiveCh        chan passiveQuotaSignal
+	passiveWG        sync.WaitGroup
+	startLocksMu     sync.Mutex
+	startLocks       map[proc.ServerKey]*startLockEntry
+	startWG          sync.WaitGroup
+	publishMu        sync.Mutex
+	sessionCapMu     sync.Mutex
+	mu               sync.Mutex
+	closed           bool
+	servers          map[string]*attachedServer
+	serversByKey     map[proc.ServerKey]*attachedServer
+	sessionDigests   map[string]string
+	inflightSessions map[string]int
+	turns            map[string]*activeTurn
+	nextSessionID    atomic.Uint64
+	nextTurnID       atomic.Uint64
+	nextAprID        atomic.Uint64
 }
 
 // Open initializes the SQLite journal, redactor, bus, account manager, approval
@@ -89,19 +91,20 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		cfg:            cfg,
-		store:          store,
-		redactor:       redactor,
-		bus:            activity.NewBus(activity.BusConfig{BufferSize: cfg.BusBufferSize, Redactor: redactor}),
-		accounts:       account.NewManager(account.Config{HomeRoot: cfg.HomeDir, GOOS: cfg.GOOS, AgyAppDataRel: cfg.AgyAppDataRel, PathEnv: cfg.PathEnv}, &journalAccountStore{store: store}, redactor),
-		approvals:      approval.NewRouter(cfg.Clock),
-		leases:         newJournalLeaseStore(store, cfg.Clock),
-		registry:       cfg.Registry,
-		startLocks:     make(map[proc.ServerKey]*startLockEntry),
-		servers:        make(map[string]*attachedServer),
-		serversByKey:   make(map[proc.ServerKey]*attachedServer),
-		sessionDigests: make(map[string]string),
-		turns:          make(map[string]*activeTurn),
+		cfg:              cfg,
+		store:            store,
+		redactor:         redactor,
+		bus:              activity.NewBus(activity.BusConfig{BufferSize: cfg.BusBufferSize, Redactor: redactor}),
+		accounts:         account.NewManager(account.Config{HomeRoot: cfg.HomeDir, GOOS: cfg.GOOS, AgyAppDataRel: cfg.AgyAppDataRel, PathEnv: cfg.PathEnv}, &journalAccountStore{store: store}, redactor),
+		approvals:        approval.NewRouter(cfg.Clock),
+		leases:           newJournalLeaseStore(store, cfg.Clock),
+		registry:         cfg.Registry,
+		startLocks:       make(map[proc.ServerKey]*startLockEntry),
+		servers:          make(map[string]*attachedServer),
+		serversByKey:     make(map[proc.ServerKey]*attachedServer),
+		sessionDigests:   make(map[string]string),
+		inflightSessions: make(map[string]int),
+		turns:            make(map[string]*activeTurn),
 	}
 	rt.prober = quota.NewProber(cfg.QuotaRunner)
 	rt.prober.Redactor = rt.sanitizeProbeText
@@ -113,6 +116,7 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		rt.prober.AgyBinary = cfg.BinaryOverrides[account.ProviderAgy]
 		rt.prober.GrokBinary = cfg.BinaryOverrides[account.ProviderGrok]
 		rt.prober.ClaudeBinary = cfg.BinaryOverrides[account.ProviderClaude]
+		rt.prober.GeminiBinary = cfg.BinaryOverrides[account.ProviderGemini]
 	}
 	rt.pool = proc.NewPool(proc.PoolConfig{
 		IDPrefix:   fmt.Sprintf("srv-%d", time.Now().UTC().UnixNano()),
@@ -178,6 +182,12 @@ func (rt *Runtime) ServerClient(serverID string) (dialect.SessionClient, bool) {
 // OpenSession opens or resumes a logical session and persists it in SQLite.
 func (rt *Runtime) OpenSession(ctx context.Context, req OpenSessionRequest) (Session, error) {
 	return rt.openSession(ctx, req)
+}
+
+// ForkSession forks an existing logical session into a new native and logical
+// session when the underlying server dialect supports session/fork.
+func (rt *Runtime) ForkSession(ctx context.Context, req ForkSessionRequest) (Session, error) {
+	return rt.forkSession(ctx, req)
 }
 
 // RunTurn executes a deduplicated, generation-fenced turn on an open session.
