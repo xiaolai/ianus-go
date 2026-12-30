@@ -5,6 +5,7 @@ package conformance_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/approval"
+	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/dialect/codexapp"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 	"github.com/xiaolai/ianus-go/pkg/state"
@@ -348,4 +350,104 @@ func TestLiveClaudeDeepSeekOptIn(t *testing.T) {
 	if err != nil || res.State != state.TurnCompleted {
 		t.Fatalf("deepseek turn = %+v, %v", res, err)
 	}
+}
+
+func runNativeLiveTurn(t *testing.T, provider account.Provider, binary string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rt, _ := openHermeticRuntime(t)
+	workDir := t.TempDir()
+
+	acct, err := rt.RegisterAccount(ctx, runtime.RegisterAccountRequest{
+		RegisterRequest: account.RegisterRequest{
+			AccountID: "live-native-" + string(provider),
+			Provider:  provider,
+			Mode:      state.IsolationNative,
+			AuthState: state.AuthLoggedIn,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount(%s native): %v", provider, err)
+	}
+	srv, err := rt.StartServer(ctx, acct.AccountID, runtime.ServerOptions{
+		CWD:        workDir,
+		BinaryPath: binary,
+	})
+	if err != nil {
+		if errors.Is(err, dialect.ErrAuthRequired) {
+			t.Skipf("%s native auth unavailable on StartServer: %v", provider, err)
+		}
+		t.Fatalf("StartServer(%s native): %v", provider, err)
+	}
+	sess, err := rt.OpenSession(ctx, runtime.OpenSessionRequest{
+		ServerID: srv.ServerID,
+		CWD:      workDir,
+	})
+	if err != nil {
+		if errors.Is(err, dialect.ErrAuthRequired) {
+			t.Skipf("%s native auth unavailable on OpenSession: %v", provider, err)
+		}
+		t.Fatalf("OpenSession(%s native): %v", provider, err)
+	}
+	res, err := rt.RunTurn(ctx, runtime.RunTurnRequest{
+		SessionID: sess.SessionID,
+		Prompt:    "Reply with the single word ok.",
+	})
+	if err != nil {
+		if errors.Is(err, dialect.ErrAuthRequired) {
+			t.Skipf("%s native auth unavailable on RunTurn: %v", provider, err)
+		}
+		t.Fatalf("RunTurn(%s native): %v (state=%d)", provider, err, res.State)
+	}
+	if res.State != state.TurnCompleted {
+		t.Fatalf("RunTurn(%s native) state = %d, want %d (TurnCompleted); res=%+v", provider, res.State, state.TurnCompleted, res)
+	}
+
+	hist, sub, err := rt.SubscribeFrom(ctx, 0, activity.Filter{SessionID: sess.SessionID, MaxLevel: activity.LevelL2})
+	if err != nil {
+		t.Fatalf("SubscribeFrom: %v", err)
+	}
+	sub.Close()
+
+	var deltas strings.Builder
+	deltaCount := 0
+	for _, env := range hist {
+		if env.Kind == activity.KindMessageDelta {
+			deltaCount++
+			var p struct {
+				Text    string `json:"text"`
+				Delta   string `json:"delta"`
+				Content struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if json.Unmarshal(env.Payload, &p) == nil {
+				deltas.WriteString(p.Text)
+				deltas.WriteString(p.Delta)
+				deltas.WriteString(p.Content.Text)
+			}
+		}
+	}
+	gotText := strings.TrimSpace(deltas.String())
+	if (deltaCount == 0 || gotText == "") && strings.TrimSpace(res.Result.Summary) == "" {
+		t.Fatalf("%s native turn completed with empty text (deltas=%d, hist=%d, summary=%q)", provider, deltaCount, len(hist), res.Result.Summary)
+	}
+	t.Logf("%s native turn PASS version=%q deltas=%d summary=%q text=%q", provider, srv.Protocol.Version, deltaCount, res.Result.Summary, gotText)
+}
+
+func TestLiveCodexNativeTurn(t *testing.T) {
+	runNativeLiveTurn(t, account.ProviderCodex, requireBinary(t, "codex"))
+}
+
+func TestLiveAgyNativeTurn(t *testing.T) {
+	bin := "/Users/joker/.local/bin/agy"
+	if info, err := os.Stat(bin); err != nil || info.Mode()&0o111 == 0 {
+		bin = requireBinary(t, "agy")
+	}
+	runNativeLiveTurn(t, account.ProviderAgy, bin)
+}
+
+func TestLiveGrokNativeTurn(t *testing.T) {
+	runNativeLiveTurn(t, account.ProviderGrok, requireBinary(t, "grok"))
 }

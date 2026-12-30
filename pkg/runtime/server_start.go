@@ -3,12 +3,14 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/proc"
+	"github.com/xiaolai/ianus-go/pkg/state"
 )
 
 func (rt *Runtime) lockServerStart(key proc.ServerKey) func() {
@@ -89,7 +91,13 @@ func (rt *Runtime) startServer(ctx context.Context, accountID string, opts Serve
 		return ServerInfo{}, err
 	}
 	rt.leases.registerKey(key)
-	srv, reused, err := rt.pool.Acquire(ctx, key, planToProc(plan))
+	procSpec := planToProc(plan)
+	if rp.Account.Mode == state.IsolationNative && procSpec.Env == nil {
+		// proc.LaunchSpec treats nil Env as empty (fail-closed); native mode
+		// explicitly opts in to the host environment so native logins work.
+		procSpec.Env = os.Environ()
+	}
+	srv, reused, err := rt.pool.Acquire(ctx, key, procSpec)
 	if err != nil {
 		_ = rp.CleanupGrokSock()
 		return ServerInfo{}, err
