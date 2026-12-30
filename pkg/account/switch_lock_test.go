@@ -297,7 +297,11 @@ func TestSharedSwitchLockGoroutineAndProcessContention(t *testing.T) {
 
 	// Real multi-process contention via subprocess re-exec.
 	readyFile := filepath.Join(dir, "ready")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSwitchLockHelperProcess$") //nolint:gosec // Re-execs current test binary.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestSwitchLockHelperProcess$") //nolint:gosec // Re-execs current test binary.
 	cmd.Env = append(os.Environ(),
 		"IANUS_TEST_LOCK_HELPER=1",
 		"IANUS_TEST_LOCK_PATH="+lockPath,

@@ -144,6 +144,20 @@ func (s *Server) Serve(ctx context.Context) error {
 	for {
 		connected, err := s.acceptOne(pipe, connEv, stopEv)
 		if !connected {
+			if isTransientAcceptErr(err) && !s.isClosed() && ctx.Err() == nil {
+				// Create the replacement instance before closing the dead one so
+				// the pipe name stays continuously owned without a gap.
+				nextPipe, nextErr := createOwnerNamedPipe(s.pipeName, false)
+				closeWinHandle(pipe)
+				if nextErr != nil {
+					if s.isClosed() || ctx.Err() != nil {
+						return nil
+					}
+					return nextErr
+				}
+				pipe = nextPipe
+				continue
+			}
 			closeWinHandle(pipe)
 			if err != nil && !s.isClosed() && ctx.Err() == nil {
 				return err
@@ -198,6 +212,9 @@ func (s *Server) acceptOne(pipe, connEv, stopEv windows.Handle) (bool, error) {
 		return true, nil
 	}
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
+		if isTransientAcceptErr(err) {
+			return false, err
+		}
 		return false, fmt.Errorf("ipc: ConnectNamedPipe: %w", err)
 	}
 
@@ -209,8 +226,11 @@ func (s *Server) acceptOne(pipe, connEv, stopEv windows.Handle) (bool, error) {
 		if gErr == nil || errors.Is(gErr, windows.ERROR_PIPE_CONNECTED) {
 			return true, nil
 		}
-		if errors.Is(gErr, windows.ERROR_OPERATION_ABORTED) || errors.Is(gErr, windows.ERROR_NO_DATA) {
+		if errors.Is(gErr, windows.ERROR_OPERATION_ABORTED) {
 			return false, nil
+		}
+		if isTransientAcceptErr(gErr) {
+			return false, gErr
 		}
 		return false, fmt.Errorf("ipc: ConnectNamedPipe result: %w", gErr)
 	case windows.WAIT_OBJECT_0 + 1:
@@ -227,6 +247,10 @@ func (s *Server) acceptOne(pipe, connEv, stopEv windows.Handle) (bool, error) {
 		}
 		return false, wErr
 	}
+}
+
+func isTransientAcceptErr(err error) bool {
+	return errors.Is(err, windows.ERROR_NO_DATA) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED)
 }
 
 func (s *Server) isClosed() bool {

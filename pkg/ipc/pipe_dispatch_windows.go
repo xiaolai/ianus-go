@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const winTurnDisconnectPoll = 25 * time.Millisecond
+const (
+	winTurnDisconnectPoll = 25 * time.Millisecond
+	winSubDrainTimeout    = 2 * time.Second
+)
 
 func (s *Server) serveConn(ctx context.Context, conn *pipeConn) {
 	defer s.wg.Done()
@@ -171,8 +174,10 @@ func (s *Server) handleSubscribe(ctx context.Context, conn *pipeConn, writeMu *s
 	}()
 
 	subWG.Add(1)
+	readDone := make(chan struct{})
 	go func() {
 		defer subWG.Done()
+		defer close(readDone)
 		var buf [1]byte
 		for {
 			if _, rErr := conn.Read(buf[:]); rErr != nil {
@@ -183,6 +188,7 @@ func (s *Server) handleSubscribe(ctx context.Context, conn *pipeConn, writeMu *s
 		}
 	}()
 
+	finishedCleanly := false
 	for {
 		ev, lag, done, ok := outbox.pop()
 		if ok {
@@ -204,8 +210,9 @@ func (s *Server) handleSubscribe(ctx context.Context, conn *pipeConn, writeMu *s
 		}
 		if done {
 			writeMu.Lock()
-			_ = writeNDJSONFrame(conn, Response{ID: req.ID, Done: true})
+			wErr := writeNDJSONFrame(conn, Response{ID: req.ID, Done: true})
 			writeMu.Unlock()
+			finishedCleanly = wErr == nil
 			break
 		}
 		select {
@@ -220,6 +227,29 @@ func (s *Server) handleSubscribe(ctx context.Context, conn *pipeConn, writeMu *s
 
 	subCancel()
 	outbox.close()
+	if finishedCleanly {
+		conn.drainBeforeClose(ctx, readDone, winSubDrainTimeout)
+	}
 	_ = conn.Close()
 	subWG.Wait()
+}
+
+// drainBeforeClose waits up to timeout (or until ctx cancels) for the peer to
+// finish reading buffered bytes and close the pipe before DisconnectNamedPipe
+// discards unread kernel buffer contents.
+func (c *pipeConn) drainBeforeClose(ctx context.Context, readDone <-chan struct{}, timeout time.Duration) {
+	if timeout <= 0 || ctx.Err() != nil || c.isClosed() {
+		return
+	}
+	stopAfter := context.AfterFunc(ctx, func() {
+		_ = c.Close()
+	})
+	defer stopAfter()
+	if err := c.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return
+	}
+	select {
+	case <-readDone:
+	case <-ctx.Done():
+	}
 }
