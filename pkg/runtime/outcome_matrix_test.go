@@ -77,6 +77,11 @@ func main() {
 				write(map[string]any{"jsonrpc": "2.0", "method": "item/completed", "params": map[string]any{"threadId": "thr-1", "turnId": nt, "item": map[string]any{"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "basic other"}}})
 			case "only":
 				write(map[string]any{"jsonrpc": "2.0", "method": "item/completed", "params": map[string]any{"threadId": "thr-1", "turnId": nt, "item": map[string]any{"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "only final"}}})
+			case "two":
+				write(map[string]any{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": "thr-1", "turnId": nt, "itemId": "m1", "delta": "checking"}})
+				write(map[string]any{"jsonrpc": "2.0", "method": "item/completed", "params": map[string]any{"threadId": "thr-1", "turnId": nt, "item": map[string]any{"id": "m1", "type": "agentMessage", "phase": "commentary", "text": "checking"}}})
+				write(map[string]any{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": "thr-1", "turnId": nt, "itemId": "m2", "delta": "final m2"}})
+				write(map[string]any{"jsonrpc": "2.0", "method": "item/completed", "params": map[string]any{"threadId": "thr-1", "turnId": nt, "item": map[string]any{"id": "m2", "type": "agentMessage", "phase": "final_answer", "text": "final m2"}}})
 			case "delta_only":
 				write(map[string]any{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": "thr-1", "turnId": nt, "itemId": "m1", "delta": "legacy "}})
 				write(map[string]any{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": "thr-1", "turnId": nt, "itemId": "m1", "delta": "stream"}})
@@ -122,18 +127,18 @@ func TestClassifyTurnOutcome_ContradictionsAndNormalize(t *testing.T) {
 		wantEv    state.TurnEvent
 		wantCode  string
 	}{
-		{"codex_max_tokens", codexID, dialect.TurnResult{Status: "max_tokens", Output: "p"}, nil, state.EvTurnFail, "invalid_terminal_status"},
-		{"codex_max_turn_requests", codexID, dialect.TurnResult{Status: "max_turn_requests", Output: "p"}, nil, state.EvTurnFail, "invalid_terminal_status"},
-		{"codex_refusal", codexID, dialect.TurnResult{Status: "refusal", Output: "p"}, nil, state.EvTurnFail, "invalid_terminal_status"},
-		{"codex_completed_bad_stop", codexID, dialect.TurnResult{Status: "completed", StopReason: "inProgress", Output: "p"}, nil, state.EvTurnFail, "invalid_terminal_status"},
-		{"codex_completed_empty_stop", codexID, dialect.TurnResult{Status: "completed", StopReason: "", Output: "p"}, nil, state.EvTurnFail, "invalid_terminal_status"},
+		{"codex_max_tokens", codexID, dialect.TurnResult{Status: "max_tokens", Output: "p", Summary: "p", SummaryTruncated: true}, nil, state.EvTurnFail, "invalid_terminal_status"},
+		{"codex_max_turn_requests", codexID, dialect.TurnResult{Status: "max_turn_requests", Output: "p", Summary: "p", SummaryTruncated: true}, nil, state.EvTurnFail, "invalid_terminal_status"},
+		{"codex_refusal", codexID, dialect.TurnResult{Status: "refusal", Output: "p", Summary: "p", SummaryTruncated: true}, nil, state.EvTurnFail, "invalid_terminal_status"},
+		{"codex_completed_bad_stop", codexID, dialect.TurnResult{Status: "completed", StopReason: "inProgress", Output: "p", Summary: "p"}, nil, state.EvTurnFail, "invalid_terminal_status"},
+		{"codex_completed_empty_stop", codexID, dialect.TurnResult{Status: "completed", StopReason: "", Output: "p", Summary: "p"}, nil, state.EvTurnFail, "invalid_terminal_status"},
 		{"codex_completed_ok", codexID, dialect.TurnResult{Status: "completed", StopReason: "completed"}, nil, state.EvTurnComplete, ""},
-		{"buggy_completed_with_conflict", acpID, dialect.TurnResult{Status: "completed", OutputSource: dialect.OutputConflict, Output: "bad", Summary: "bad"}, nil, state.EvTurnFail, "output_conflict"},
+		{"buggy_completed_with_conflict", acpID, dialect.TurnResult{Status: "completed", OutputSource: dialect.OutputConflict, Output: "bad", Summary: "bad", SummaryTruncated: true}, nil, state.EvTurnFail, "output_conflict"},
 		{"acp_max_tokens_ok", acpID, dialect.TurnResult{Status: "max_tokens"}, nil, state.EvTurnComplete, ""},
-		{"unknown_status", acpID, dialect.TurnResult{Status: "weird"}, nil, state.EvTurnFail, "invalid_terminal_status"},
-		{"err_client_closed", codexID, dialect.TurnResult{}, dialect.ErrClientClosed, state.EvTurnServerLost, "server_lost"},
-		{"err_canceled", codexID, dialect.TurnResult{}, context.Canceled, state.EvTurnInterruptDone, "cancelled"},
-		{"err_generic", codexID, dialect.TurnResult{}, errors.New("boom"), state.EvTurnFail, "turn_failed"},
+		{"unknown_status", acpID, dialect.TurnResult{Status: "weird", Summary: "draft", SummaryTruncated: true}, nil, state.EvTurnFail, "invalid_terminal_status"},
+		{"err_client_closed", codexID, dialect.TurnResult{Summary: "draft", SummaryTruncated: true}, dialect.ErrClientClosed, state.EvTurnServerLost, "server_lost"},
+		{"err_canceled", codexID, dialect.TurnResult{Summary: "draft", SummaryTruncated: true}, context.Canceled, state.EvTurnInterruptDone, "cancelled"},
+		{"err_generic", codexID, dialect.TurnResult{Summary: "draft", SummaryTruncated: true}, errors.New("boom"), state.EvTurnFail, "turn_failed"},
 	}
 
 	for _, tc := range cases {
@@ -143,12 +148,14 @@ func TestClassifyTurnOutcome_ContradictionsAndNormalize(t *testing.T) {
 				t.Fatalf("got (%v, %q, %q), want (%v, %q)", ev, code, msg, tc.wantEv, tc.wantCode)
 			}
 			norm := normalizeTurnResult(ev, code, msg, tc.res)
+			if ev != state.EvTurnComplete {
+				if norm.Output != "" || norm.Summary != "" || norm.SummaryTruncated {
+					t.Fatalf("non-completed normalize leaked output/summary: %+v", norm)
+				}
+			}
 			if ev == state.EvTurnFail && tc.res.Status == "completed" {
 				if norm.Status != "failed" || norm.ErrorCode != tc.wantCode || norm.Output != "" {
 					t.Fatalf("normalize failed to downgrade contradiction: %+v", norm)
-				}
-				if tc.res.OutputSource == dialect.OutputConflict && norm.Summary != "" {
-					t.Fatalf("conflict summary not cleared: %+v", norm)
 				}
 			}
 		})
@@ -213,6 +220,55 @@ func TestRuntime_RawHashesRedactionAndCrossProcessReplay(t *testing.T) {
 	deltaRes, err := rt.RunTurn(ctx, RunTurnRequest{TurnID: "t-delta", SessionID: sess.SessionID, Principal: "p", RequestID: "r4", Prompt: "delta_only"})
 	if err != nil || deltaRes.State != state.TurnCompleted || deltaRes.Result.OutputSource != dialect.OutputDeltaOnly || deltaRes.Result.Output != "legacy stream" {
 		t.Fatalf("deltaRes = (%+v, %v)", deltaRes, err)
+	}
+
+	twoRes, err := rt.RunTurn(ctx, RunTurnRequest{TurnID: "t-two", SessionID: sess.SessionID, Principal: "p", RequestID: "r-two", Prompt: "two"})
+	if err != nil || twoRes.State != state.TurnCompleted || twoRes.Result.OutputSource != dialect.OutputVerified || twoRes.Result.OutputItemID != "m2" || twoRes.Result.Output != "final m2" {
+		t.Fatalf("twoRes = (%+v, %v)", twoRes, err)
+	}
+
+	// Deduplicated retries must preserve provenance and exact final output.
+	twoDup, err := rt.RunTurn(ctx, RunTurnRequest{TurnID: "t-two-dup", SessionID: sess.SessionID, Principal: "p", RequestID: "r-two", Prompt: "two"})
+	if err != nil || !twoDup.Deduplicated || twoDup.TurnID != "t-two" || twoDup.State != state.TurnCompleted || twoDup.Result.OutputSource != dialect.OutputVerified || twoDup.Result.OutputItemID != "m2" || twoDup.Result.Output != "final m2" || twoDup.Result.Summary != "final m2" {
+		t.Fatalf("twoDup = (%+v, %v)", twoDup, err)
+	}
+	onlyDup, err := rt.RunTurn(ctx, RunTurnRequest{TurnID: "t-only-dup", SessionID: sess.SessionID, Principal: "p", RequestID: "r3", Prompt: "only"})
+	if err != nil || !onlyDup.Deduplicated || onlyDup.TurnID != "t-only" || onlyDup.State != state.TurnCompleted || onlyDup.Result.OutputSource != dialect.OutputItemCompleted || onlyDup.Result.OutputItemID != "m1" || onlyDup.Result.Output != "only final" || onlyDup.Result.Summary != "only final" {
+		t.Fatalf("onlyDup = (%+v, %v)", onlyDup, err)
+	}
+	conflictDup, err := rt.RunTurn(ctx, RunTurnRequest{TurnID: "t-conflict-dup", SessionID: sess.SessionID, Principal: "p", RequestID: "r2", Prompt: "basic_conflict"})
+	if err != nil || !conflictDup.Deduplicated || conflictDup.TurnID != "t-conflict" || conflictDup.State != state.TurnFailed || conflictDup.Result.OutputSource != dialect.OutputConflict || conflictDup.Result.Output != "" || conflictDup.Result.Summary != "" || conflictDup.Result.ErrorCode != "output_conflict" {
+		t.Fatalf("conflictDup = (%+v, %v)", conflictDup, err)
+	}
+
+	// Split-delta exact-literal secret reassembly must be scrubbed on Runtime replay.
+	const literalSecret = "SUPER_LITERAL_TOKEN_999"
+	rt.redactor.RegisterSecret(literalSecret)
+	if _, err := rt.store.CreateTurn(ctx, journal.TurnRecord{
+		TurnID: "t-split-lit", SessionID: sess.SessionID, ServerID: srv.ServerID, AccountID: acct.AccountID,
+		AccountGeneration: 1, Principal: "p", RequestID: "r-split-lit", RequestDigest: [32]byte{1}, State: uint8(state.TurnCompleted),
+	}); err != nil {
+		t.Fatalf("CreateTurn split-lit: %v", err)
+	}
+	for _, part := range []string{"prefix SUPER_LIT", "ERAL_TOKEN_999 suffix"} {
+		if _, err := rt.store.CommitActivity(ctx, journal.ActivityRecord{
+			ServerID: srv.ServerID, SessionID: sess.SessionID, TurnID: "t-split-lit", AccountID: acct.AccountID,
+			Provider: "codex", Dialect: "codexapp-v1", Level: uint8(activity.LevelL1), Kind: string(activity.KindMessageDelta),
+			Payload: mustJSON(map[string]any{"itemId": "m1", "delta": part}),
+		}, nil); err != nil {
+			t.Fatalf("CommitActivity split-lit delta: %v", err)
+		}
+	}
+	if _, err := rt.store.CommitActivity(ctx, journal.ActivityRecord{
+		ServerID: srv.ServerID, SessionID: sess.SessionID, TurnID: "t-split-lit", AccountID: acct.AccountID,
+		Provider: "codex", Dialect: "codexapp-v1", Level: uint8(activity.LevelL0), Kind: string(activity.KindTurnCompleted),
+		Payload: mustJSON(map[string]any{"outcome_v": 1, "state": state.TurnCompleted, "status": "completed", "output_source": "delta_only", "output_item_id": "m1", "output_bytes": 37}),
+	}, nil); err != nil {
+		t.Fatalf("CommitActivity split-lit done: %v", err)
+	}
+	splitLitOut, err := rt.ReconstructTurnOutcome(ctx, "t-split-lit")
+	if err != nil || !splitLitOut.Redacted || strings.Contains(splitLitOut.Output, literalSecret) || splitLitOut.Output != "prefix "+activity.RedactedPlaceholder+" suffix" {
+		t.Fatalf("splitLitOut = (%+v, %v)", splitLitOut, err)
 	}
 
 	// Seed a synthetic v1.1.0 legacy turn lacking outcome_v.
@@ -301,5 +357,26 @@ func TestReconstructTurnOutcome_IgnoresL2AndResultFrameMetadataOnly(t *testing.T
 	gotRF := ReconstructTurnOutcomeFromEnvelopes("t-2", resFrame)
 	if gotRF.Evidence != ReplayEvidenceMetadataOnly || gotRF.Output != "" {
 		t.Fatalf("result_frame replay = %+v, want metadata_only", gotRF)
+	}
+
+	splitPattern := []activity.Envelope{
+		{TurnID: "t-3", SessionID: "s-1", Level: activity.LevelL1, Kind: activity.KindMessageDelta, Payload: mustJSON(map[string]any{"delta": "bas"})},
+		{TurnID: "t-3", SessionID: "s-1", Level: activity.LevelL1, Kind: activity.KindMessageDelta, Payload: mustJSON(map[string]any{"delta": "ic rev"})},
+		{TurnID: "t-3", SessionID: "s-1", Level: activity.LevelL1, Kind: activity.KindMessageDelta, Payload: mustJSON(map[string]any{"delta": "iewer"})},
+		{TurnID: "t-3", SessionID: "s-1", Level: activity.LevelL0, Kind: activity.KindTurnCompleted, Payload: mustJSON(map[string]any{"outcome_v": 1, "state": stDone, "status": "completed", "output_source": "delta_only", "output_bytes": 14})},
+	}
+	gotPat := ReconstructTurnOutcomeFromEnvelopes("t-3", splitPattern)
+	if gotPat.Evidence != ReplayEvidenceComplete || !gotPat.Redacted || gotPat.Output != "basic "+activity.RedactedPlaceholder {
+		t.Fatalf("split pattern replay = %+v, want %q", gotPat, "basic "+activity.RedactedPlaceholder)
+	}
+
+	compaction := []activity.Envelope{
+		{TurnID: "t-4", SessionID: "s-1", Level: activity.LevelL1, Kind: activity.KindMessageDelta, Payload: mustJSON(map[string]any{"sessionUpdate": "compaction_summary_chunk", "content": map[string]any{"type": "text", "text": "COMPACTION SUMMARY "}})},
+		{TurnID: "t-4", SessionID: "s-1", Level: activity.LevelL1, Kind: activity.KindMessageDelta, Payload: mustJSON(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "assistant answer"}})},
+		{TurnID: "t-4", SessionID: "s-1", Level: activity.LevelL0, Kind: activity.KindTurnCompleted, Payload: mustJSON(map[string]any{"outcome_v": 1, "state": stDone, "status": "completed", "output_source": "delta_only", "output_bytes": 16})},
+	}
+	gotComp := ReconstructTurnOutcomeFromEnvelopes("t-4", compaction)
+	if gotComp.Evidence != ReplayEvidenceComplete || gotComp.Output != "assistant answer" {
+		t.Fatalf("compaction replay = %+v, want %q", gotComp, "assistant answer")
 	}
 }

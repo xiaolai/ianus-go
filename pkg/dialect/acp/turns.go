@@ -112,11 +112,14 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		StopReason:       callRes.resp.StopReason,
 		Usage:            usage,
 	}
-	if status == "completed" && snap.output != "" {
-		res.Output = snap.output
-		res.OutputBytes = snap.outputBytes
-		res.OutputTruncated = snap.outputTrunc
-		res.OutputSource = dialect.OutputDeltaOnly
+	switch status {
+	case "completed", "max_tokens", "max_turn_requests", "refusal":
+		if snap.output != "" {
+			res.Output = snap.output
+			res.OutputBytes = snap.outputBytes
+			res.OutputTruncated = snap.outputTrunc
+			res.OutputSource = dialect.OutputDeltaOnly
+		}
 	}
 	return res, nil
 }

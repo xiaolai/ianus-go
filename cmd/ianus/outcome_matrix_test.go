@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -197,6 +198,9 @@ func TestCLI_Daemon_Replay_OutcomeMatrix(t *testing.T) {
 			if rtRes.State.String() != sc.wantState || string(rtRes.Result.OutputSource) != sc.wantSource || rtRes.Result.ErrorCode != sc.wantCode || rtRes.Result.Output != sc.wantBody || rtRes.Result.SummaryTruncated != sc.wantSumTrunc {
 				t.Fatalf("json TurnResult mismatch: %+v", rtRes)
 			}
+			if sc.wantState != "completed" && (rtRes.Result.Summary != "" || rtRes.Result.SummaryTruncated) {
+				t.Fatalf("non-completed standalone JSON leaked summary: %+v", rtRes.Result)
+			}
 
 			// Cross-process replay --outcome (JSON & text).
 			var repJSON, repErr bytes.Buffer
@@ -254,7 +258,9 @@ func TestCLI_Daemon_Replay_OutcomeMatrix(t *testing.T) {
 	}()
 	defer func() {
 		dCancel()
-		<-dDone
+		if dErr := <-dDone; dErr != nil && !errors.Is(dErr, context.Canceled) {
+			t.Errorf("daemon exit: %v", dErr)
+		}
 	}()
 	if _, err := bufio.NewReader(pr).ReadString('\n'); err != nil {
 		t.Fatalf("daemon ready: %v", err)
@@ -284,8 +290,51 @@ func TestCLI_Daemon_Replay_OutcomeMatrix(t *testing.T) {
 			if sc.name == "conflict" && (ipcRes.Summary != "" || ipcRes.Result.Summary != "" || ipcRes.Result.Conflict == nil) {
 				t.Fatalf("daemon conflict leaked summary or omitted conflict: %+v", ipcRes)
 			}
+			if sc.wantState != "completed" && (ipcRes.Summary != "" || ipcRes.Result.Summary != "" || ipcRes.Result.SummaryTruncated) {
+				t.Fatalf("non-completed daemon JSON leaked summary: %+v", ipcRes)
+			}
 		})
 	}
+
+	// 3) Daemon IPC deduplicated retries must preserve provenance and exact output.
+	t.Run("daemon_dedup_provenance", func(t *testing.T) {
+		cliCtx, cliCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cliCancel()
+		cli, err := ipc.Dial(cliCtx, sock)
+		if err != nil {
+			t.Fatalf("ipc.Dial: %v", err)
+		}
+		defer func() { _ = cli.Close() }()
+		for _, tc := range []struct {
+			reqID      string
+			prompt     string
+			wantSource string
+			wantItemID string
+			wantBody   string
+		}{
+			{"dedup-two", "two", "verified", "m2", "final answer"},
+			{"dedup-only", "only", "item_completed", "m1", "only body"},
+		} {
+			first, err := cli.RunTurn(cliCtx, ipc.RunTurnRequest{
+				Provider: "codex", CWD: home, Principal: "p", RequestID: tc.reqID, Prompt: tc.prompt,
+			})
+			if err != nil {
+				t.Fatalf("%s first: %v", tc.prompt, err)
+			}
+			dup, err := cli.RunTurn(cliCtx, ipc.RunTurnRequest{
+				SessionID: first.SessionID, Principal: "p", RequestID: tc.reqID, Prompt: tc.prompt,
+			})
+			if err != nil {
+				t.Fatalf("%s dup: %v", tc.prompt, err)
+			}
+			if !dup.Deduplicated || dup.TurnID != first.TurnID || dup.State != "completed" ||
+				dup.OutputSource != tc.wantSource || dup.Result.OutputSource != tc.wantSource ||
+				dup.Result.OutputItemID != tc.wantItemID || dup.Result.Output != tc.wantBody ||
+				dup.Summary != tc.wantBody || dup.Result.Summary != tc.wantBody {
+				t.Fatalf("%s dup mismatch: %+v (first=%+v)", tc.prompt, dup, first)
+			}
+		}
+	})
 }
 
 func checkTurnOutput(t *testing.T, stdout, wantState, wantSource, wantCode, wantBody string, wantSumTrunc bool) {

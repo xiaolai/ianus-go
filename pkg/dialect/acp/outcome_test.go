@@ -98,8 +98,12 @@ func TestACP_OutcomeChunkInvarianceAndStopReasons(t *testing.T) {
 
 	for _, sr := range []string{"max_tokens", "max_turn_requests", "refusal"} {
 		res := runACPTurn(t, []string{"partial"}, sr)
-		if res.Status != sr || res.StopReason != sr || res.OutputSource != dialect.OutputNone || res.Output != "" || res.Summary != "partial" {
+		if res.Status != sr || res.StopReason != sr || res.OutputSource != dialect.OutputDeltaOnly || res.Output != "partial" || res.OutputBytes != int64(len("partial")) || res.OutputTruncated || res.Summary != "partial" {
 			t.Fatalf("stopReason=%s: res=%+v", sr, res)
 		}
+	}
+	emptyRes := runACPTurn(t, nil, "max_tokens")
+	if emptyRes.Status != "max_tokens" || emptyRes.OutputSource != dialect.OutputNone || emptyRes.Output != "" || emptyRes.OutputBytes != 0 {
+		t.Fatalf("empty max_tokens: res=%+v", emptyRes)
 	}
 }

@@ -102,14 +102,18 @@ func ReconstructTurnOutcomeFromEnvelopes(turnID string, envs []activity.Envelope
 				}
 			case activity.KindMessageDelta:
 				var p struct {
-					ItemID  string `json:"itemId"`
-					Delta   string `json:"delta"`
-					Text    string `json:"text"`
-					Content struct {
+					ItemID        string `json:"itemId"`
+					SessionUpdate string `json:"sessionUpdate"`
+					Delta         string `json:"delta"`
+					Text          string `json:"text"`
+					Content       struct {
 						Text string `json:"text"`
 					} `json:"content"`
 				}
 				if json.Unmarshal(env.Payload, &p) == nil {
+					if p.SessionUpdate != "" && p.SessionUpdate != "agent_message_chunk" {
+						continue
+					}
 					chunk := p.Delta
 					if chunk == "" {
 						chunk = p.Text
@@ -215,6 +219,9 @@ func ReconstructTurnOutcomeFromEnvelopes(turnID string, envs []activity.Envelope
 	default:
 		out.Evidence = ReplayEvidenceMetadataOnly
 	}
+	if out.Output != "" {
+		out.Output = activity.RedactText(out.Output)
+	}
 	return out
 }
 
@@ -246,6 +253,9 @@ func (rt *Runtime) ReconstructTurnOutcome(ctx context.Context, turnID string) (R
 		cursor = page[len(page)-1].Seq
 	}
 	out := ReconstructTurnOutcomeFromEnvelopes(turnID, envs)
+	if rt.redactor != nil && out.Output != "" {
+		out.Output = rt.redactor.RedactText(out.Output)
+	}
 	if out.SessionID == "" {
 		out.SessionID = rec.SessionID
 	}

@@ -294,10 +294,9 @@ func normalizeTurnResult(ev state.TurnEvent, code, msg string, res dialect.TurnR
 		res.Output = ""
 		res.OutputBytes = 0
 		res.OutputTruncated = false
-		if res.OutputSource == dialect.OutputConflict {
-			res.Summary = ""
-			res.SummaryTruncated = false
-		} else {
+		res.Summary = ""
+		res.SummaryTruncated = false
+		if res.OutputSource != dialect.OutputConflict {
 			res.OutputSource = dialect.OutputNone
 			res.OutputItemID = ""
 		}
@@ -307,10 +306,9 @@ func normalizeTurnResult(ev state.TurnEvent, code, msg string, res dialect.TurnR
 		res.Output = ""
 		res.OutputBytes = 0
 		res.OutputTruncated = false
-		if res.OutputSource == dialect.OutputConflict {
-			res.Summary = ""
-			res.SummaryTruncated = false
-		} else if res.OutputSource != "" {
+		res.Summary = ""
+		res.SummaryTruncated = false
+		if res.OutputSource != dialect.OutputConflict && res.OutputSource != "" {
 			res.OutputSource = dialect.OutputNone
 			res.OutputItemID = ""
 		}

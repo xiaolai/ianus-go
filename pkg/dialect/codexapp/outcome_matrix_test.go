@@ -493,19 +493,18 @@ func TestOutcomeMatrix_RawRedactionSensitiveStringsAndPostCompletionDelta(t *tes
 
 func TestOutcomeMatrix_TerminalStatusesAndDraftSummary(t *testing.T) {
 	cases := []struct {
-		name      string
-		status    string
-		include   bool
-		errMsg    string
-		wantStat  string
-		wantCode  string
-		wantDraft string
+		name     string
+		status   string
+		include  bool
+		errMsg   string
+		wantStat string
+		wantCode string
 	}{
-		{"failed", "failed", true, "boom", "failed", "turn_failed", "draft"},
-		{"interrupted", "interrupted", true, "", "cancelled", "cancelled", "draft"},
-		{"inProgress", "inProgress", true, "", "failed", "invalid_terminal_status", "draft"},
-		{"missing", "", false, "", "failed", "invalid_terminal_status", "draft"},
-		{"unknown", "weirdState", true, "", "failed", "invalid_terminal_status", "draft"},
+		{"failed", "failed", true, "boom", "failed", "turn_failed"},
+		{"interrupted", "interrupted", true, "", "cancelled", "cancelled"},
+		{"inProgress", "inProgress", true, "", "failed", "invalid_terminal_status"},
+		{"missing", "", false, "", "failed", "invalid_terminal_status"},
+		{"unknown", "weirdState", true, "", "failed", "invalid_terminal_status"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -519,8 +518,8 @@ func TestOutcomeMatrix_TerminalStatusesAndDraftSummary(t *testing.T) {
 			if res.Output != "" || res.OutputSource != dialect.OutputNone || res.OutputBytes != 0 {
 				t.Fatalf("non-completed turn leaked output: %+v", res)
 			}
-			if res.Summary != tc.wantDraft {
-				t.Fatalf("draft Summary = %q, want %q", res.Summary, tc.wantDraft)
+			if res.Summary != "" || res.SummaryTruncated {
+				t.Fatalf("non-completed Summary=%q trunc=%v, want empty false", res.Summary, res.SummaryTruncated)
 			}
 			if tc.errMsg != "" && res.Error != tc.errMsg {
 				t.Fatalf("res.Error = %q, want %q", res.Error, tc.errMsg)

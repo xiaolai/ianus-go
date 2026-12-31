@@ -174,7 +174,42 @@ func (rt *Runtime) checkTurnDedup(ctx context.Context, principal, sessionID, req
 	}
 	switch state.CheckRequestDigest(existing.RequestDigest, true, digest) {
 	case state.DedupReturnExisting:
-		return TurnResult{TurnID: existing.TurnID, SessionID: existing.SessionID, State: state.TurnState(existing.State), CommittedOutput: existing.CommittedOutput, Deduplicated: true}, true, nil
+		res := TurnResult{
+			TurnID:          existing.TurnID,
+			SessionID:       existing.SessionID,
+			State:           state.TurnState(existing.State),
+			CommittedOutput: existing.CommittedOutput,
+			Deduplicated:    true,
+		}
+		if res.State.IsTerminal() {
+			if recOut, rErr := rt.ReconstructTurnOutcome(ctx, existing.TurnID); rErr == nil && recOut.Evidence != ReplayEvidenceInsufficient {
+				var summary string
+				summaryTrunc := recOut.SummaryTruncated
+				if recOut.State != state.TurnCompleted {
+					summaryTrunc = false
+				} else if recOut.Output != "" {
+					b := dialect.NewBoundedUTF8(dialect.MaxSummaryBytes)
+					b.WriteString(recOut.Output)
+					summary = b.String()
+					summaryTrunc = recOut.SummaryTruncated || b.Truncated()
+				}
+				res.Result = dialect.TurnResult{
+					Status:           recOut.Status,
+					StopReason:       recOut.StopReason,
+					Summary:          summary,
+					SummaryTruncated: summaryTrunc,
+					Output:           recOut.Output,
+					OutputSource:     recOut.OutputSource,
+					OutputItemID:     recOut.OutputItemID,
+					OutputBytes:      recOut.OutputBytes,
+					OutputTruncated:  recOut.OutputTruncated,
+					ErrorCode:        recOut.ErrorCode,
+					Error:            recOut.Error,
+					Conflict:         recOut.Conflict,
+				}
+			}
+		}
+		return res, true, nil
 	case state.DedupRejectConflict:
 		return TurnResult{}, false, state.ErrDuplicateConflict
 	case state.DedupAcceptNew:

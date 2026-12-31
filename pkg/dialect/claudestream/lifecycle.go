@@ -254,9 +254,12 @@ func (c *Client) handleResult(env inboundEnvelope, raw json.RawMessage) {
 			status = "cancelled"
 		}
 	}
+	sum := dialect.NewBoundedUTF8(dialect.MaxSummaryBytes)
+	sum.WriteString(env.Result)
 	res := dialect.TurnResult{
 		Status:            status,
-		Summary:           env.Result,
+		Summary:           sum.String(),
+		SummaryTruncated:  sum.Truncated(),
 		OutputSource:      dialect.OutputNone,
 		StopReason:        env.StopReason,
 		Usage:             dialect.CloneRaw(env.Usage),

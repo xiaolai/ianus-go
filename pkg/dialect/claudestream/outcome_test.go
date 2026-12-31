@@ -11,6 +11,7 @@ import (
 
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/dialect/claudestream"
+	"github.com/xiaolai/ianus-go/pkg/ipc"
 )
 
 func runClaudeResultTurn(t *testing.T, subtype string, isError bool, resultText string) dialect.TurnResult {
@@ -67,12 +68,48 @@ func TestClaudeStream_OutcomeResultFrame(t *testing.T) {
 
 	big := strings.Repeat("c", dialect.MaxOutputBytes-1) + "不" + strings.Repeat("d", 10)
 	bigRes := runClaudeResultTurn(t, "success", false, big)
-	if bigRes.OutputSource != dialect.OutputResultFrame || bigRes.Summary != big || bigRes.OutputBytes != int64(len(big)) || !bigRes.OutputTruncated || !utf8.ValidString(bigRes.Output) || len(bigRes.Output) != dialect.MaxOutputBytes-1 {
-		t.Fatalf("bigRes: source=%q sumLen=%d outLen=%d bytes=%d trunc=%v", bigRes.OutputSource, len(bigRes.Summary), len(bigRes.Output), bigRes.OutputBytes, bigRes.OutputTruncated)
+	if bigRes.OutputSource != dialect.OutputResultFrame || bigRes.Summary != big[:dialect.MaxSummaryBytes] || !bigRes.SummaryTruncated || bigRes.OutputBytes != int64(len(big)) || !bigRes.OutputTruncated || !utf8.ValidString(bigRes.Output) || len(bigRes.Output) != dialect.MaxOutputBytes-1 {
+		t.Fatalf("bigRes: source=%q sumLen=%d sumTrunc=%v outLen=%d bytes=%d trunc=%v", bigRes.OutputSource, len(bigRes.Summary), bigRes.SummaryTruncated, len(bigRes.Output), bigRes.OutputBytes, bigRes.OutputTruncated)
 	}
 
 	failRes := runClaudeResultTurn(t, "error_during_execution", true, "err body")
 	if failRes.Status != "failed" || failRes.OutputSource != dialect.OutputNone || failRes.Output != "" || failRes.Summary != "err body" {
 		t.Fatalf("failRes = %+v", failRes)
+	}
+}
+
+func TestClaudeStream_400KiBFitsIPCFrame(t *testing.T) {
+	body := strings.Repeat("k", 400<<10)
+	res := runClaudeResultTurn(t, "success", false, body)
+	if res.Status != "completed" || res.OutputSource != dialect.OutputResultFrame {
+		t.Fatalf("status=%q source=%q", res.Status, res.OutputSource)
+	}
+	if len(res.Summary) != dialect.MaxSummaryBytes || !res.SummaryTruncated || !utf8.ValidString(res.Summary) {
+		t.Fatalf("summary len=%d trunc=%v valid=%v, want %d true true", len(res.Summary), res.SummaryTruncated, utf8.ValidString(res.Summary), dialect.MaxSummaryBytes)
+	}
+	if len(res.Output) != len(body) || res.OutputBytes != int64(len(body)) || res.OutputTruncated {
+		t.Fatalf("output len=%d bytes=%d trunc=%v, want %d %d false", len(res.Output), res.OutputBytes, res.OutputTruncated, len(body), len(body))
+	}
+	frame, err := json.Marshal(ipc.RunTurnResult{
+		TurnID:       "t-1",
+		SessionID:    "s-1",
+		State:        "completed",
+		Summary:      res.Summary,
+		OutputSource: string(res.OutputSource),
+		Result: ipc.RunTurnOutcome{
+			Status:           res.Status,
+			Summary:          res.Summary,
+			SummaryTruncated: res.SummaryTruncated,
+			Output:           res.Output,
+			OutputSource:     string(res.OutputSource),
+			OutputBytes:      res.OutputBytes,
+			OutputTruncated:  res.OutputTruncated,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal ipc.RunTurnResult: %v", err)
+	}
+	if len(frame) >= ipc.DefaultMaxFrameBytes {
+		t.Fatalf("IPC frame size %d >= DefaultMaxFrameBytes %d", len(frame), ipc.DefaultMaxFrameBytes)
 	}
 }

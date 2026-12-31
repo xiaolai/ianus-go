@@ -224,11 +224,27 @@ func (h *runtimeIPCHandler) RunTurn(ctx context.Context, req ipc.RunTurnRequest)
 	if err != nil {
 		return ipc.RunTurnResult{}, err
 	}
-	summary := res.Result.Summary
-	if res.Result.OutputSource == dialect.OutputConflict {
+	outcomeSummary := res.Result.Summary
+	summaryTrunc := res.Result.SummaryTruncated
+	if len(outcomeSummary) > dialect.MaxSummaryBytes {
+		b := dialect.NewBoundedUTF8(dialect.MaxSummaryBytes)
+		b.WriteString(outcomeSummary)
+		outcomeSummary = b.String()
+		summaryTrunc = true
+	}
+	summary := outcomeSummary
+	if res.State != state.TurnCompleted || res.Result.OutputSource == dialect.OutputConflict {
 		summary = ""
-	} else if summary == "" && res.State == state.TurnCompleted && res.Result.OutputSource == "" {
+		outcomeSummary = ""
+		summaryTrunc = false
+	} else if summary == "" && !res.Deduplicated && res.Result.OutputSource == "" {
 		summary = collectTurnDeltas(ctx, h.rt, res.SessionID, res.TurnID)
+		if len(summary) > dialect.MaxSummaryBytes {
+			b := dialect.NewBoundedUTF8(dialect.MaxSummaryBytes)
+			b.WriteString(summary)
+			summary = b.String()
+			summaryTrunc = true
+		}
 	}
 	return ipc.RunTurnResult{
 		TurnID:          res.TurnID,
@@ -243,8 +259,8 @@ func (h *runtimeIPCHandler) RunTurn(ctx context.Context, req ipc.RunTurnRequest)
 		ErrorCode:       res.Result.ErrorCode,
 		Result: ipc.RunTurnOutcome{
 			Status:            res.Result.Status,
-			Summary:           res.Result.Summary,
-			SummaryTruncated:  res.Result.SummaryTruncated,
+			Summary:           outcomeSummary,
+			SummaryTruncated:  summaryTrunc,
 			Output:            res.Result.Output,
 			OutputSource:      string(res.Result.OutputSource),
 			OutputItemID:      res.Result.OutputItemID,

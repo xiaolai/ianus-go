@@ -179,8 +179,8 @@ func finalizeResultLocked(pt *pendingTurn, res dialect.TurnResult, kind activity
 			}
 			kind = activity.KindTurnFailed
 		} else {
-			win, hasWin := pt.items.winner()
 			if res.Status == "completed" {
+				win, hasWin := pt.items.winner()
 				if hasWin {
 					res.Output = win.output
 					res.OutputSource = win.source
@@ -204,12 +204,14 @@ func finalizeResultLocked(pt *pendingTurn, res dialect.TurnResult, kind activity
 				res.OutputItemID = ""
 				res.OutputBytes = 0
 				res.OutputTruncated = false
-				if hasWin {
-					res.Summary = win.summary
-					res.SummaryTruncated = win.summaryTruncated
-				}
+				res.Summary = ""
+				res.SummaryTruncated = false
 			}
 		}
+	}
+	if res.Status != "completed" {
+		res.Summary = ""
+		res.SummaryTruncated = false
 	}
 	if len(res.Usage) == 0 && len(pt.lastUsage) > 0 {
 		res.Usage = dialect.CloneRaw(pt.lastUsage)
