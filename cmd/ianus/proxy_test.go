@@ -123,7 +123,7 @@ func TestCLIProbeAndDaemonAndRunProxyFlags(t *testing.T) {
 		t.Fatalf("run --proxy --socket expected exitCodeError(2), got %v", err)
 	}
 
-	// daemon accepts --proxy and --inherit-proxy and reports v1.1.0 readiness.
+	// daemon accepts --proxy and --inherit-proxy and reports v1.1.1 readiness.
 	runHome := t.TempDir()
 	sockDir, sErr := os.MkdirTemp("/tmp", "ipx-*")
 	if sErr == nil {
@@ -145,7 +145,7 @@ func TestCLIProbeAndDaemonAndRunProxyFlags(t *testing.T) {
 			OK      bool   `json:"ok"`
 			Version string `json:"version"`
 		}
-		if err := json.Unmarshal([]byte(readyLine), &ready); err != nil || !ready.OK || ready.Version != "1.1.0" {
+		if err := json.Unmarshal([]byte(readyLine), &ready); err != nil || !ready.OK || ready.Version != "1.1.1" {
 			dCancel()
 			t.Fatalf("unexpected daemon ready JSON %q err=%v", readyLine, err)
 		}

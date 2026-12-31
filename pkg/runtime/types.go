@@ -20,7 +20,7 @@ import (
 )
 
 // Version identifies the current ianus-go runtime release version.
-const Version = "1.1.0"
+const Version = "1.1.1"
 
 const (
 	defaultBusBufferSize = 256
