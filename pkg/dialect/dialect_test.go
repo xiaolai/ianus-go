@@ -208,8 +208,8 @@ func TestSnakeCaseJSONTags(t *testing.T) {
 }
 
 func TestHelpersNilGuardsAndVersion(t *testing.T) {
-	if dialect.DefaultClientVersion != "1.1.1" {
-		t.Fatalf("DefaultClientVersion = %q, want 1.1.1", dialect.DefaultClientVersion)
+	if dialect.DefaultClientVersion != "1.1.2" {
+		t.Fatalf("DefaultClientVersion = %q, want 1.1.2", dialect.DefaultClientVersion)
 	}
 
 	// Nil Registry guards.
@@ -263,7 +263,7 @@ func TestHelpersNilGuardsAndVersion(t *testing.T) {
 		t.Fatal("CopyEnv aliased original slice")
 	}
 	name, ver := dialect.ClientIdentity(dialect.AttachOptions{})
-	if name != dialect.DefaultClientName || ver != "1.1.1" {
+	if name != dialect.DefaultClientName || ver != "1.1.2" {
 		t.Fatalf("ClientIdentity defaults = (%q, %q)", name, ver)
 	}
 	name, ver = dialect.ClientIdentity(dialect.AttachOptions{ClientName: " custom ", ClientVersion: " 2.0.0 "})

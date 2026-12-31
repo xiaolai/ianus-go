@@ -136,7 +136,7 @@ func TestDaemonIPCAndCrossProcessCancel(t *testing.T) {
 		Socket  string `json:"socket"`
 		Version string `json:"version"`
 	}
-	if err := json.Unmarshal([]byte(readyLine), &ready); err != nil || !ready.OK || ready.Version != "1.1.1" || ready.Socket != sock {
+	if err := json.Unmarshal([]byte(readyLine), &ready); err != nil || !ready.OK || ready.Version != "1.1.2" || ready.Socket != sock {
 		dCancel()
 		t.Fatalf("unexpected ready JSON %q err=%v", readyLine, err)
 	}
@@ -151,7 +151,7 @@ func TestDaemonIPCAndCrossProcessCancel(t *testing.T) {
 	defer func() { _ = cli.Close() }()
 
 	ping, err := cli.Ping(cliCtx)
-	if err != nil || !ping.OK || ping.Version != "1.1.1" {
+	if err != nil || !ping.OK || ping.Version != "1.1.2" {
 		dCancel()
 		t.Fatalf("Ping = (%+v, %v)", ping, err)
 	}
