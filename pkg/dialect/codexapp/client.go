@@ -23,7 +23,7 @@ type pendingTurn struct {
 	done               bool
 	approvalCtx        context.Context
 	cancelApproval     context.CancelFunc
-	summary            []byte
+	items              *itemTracker
 	lastUsage          json.RawMessage
 	deferred           map[string]deferredCompletion
 	ch                 chan dialect.TurnResult
@@ -81,7 +81,9 @@ func newClient(tr dialect.Transport, cb dialect.Callbacks, opts dialect.AttachOp
 			if dir == rpc.ClientToServer {
 				label = dialect.DirectionClientToServer
 			}
-			c.emitter.RawFrame("", "", label, c.frameScrubber.scrub(dir, raw))
+			scrubbed := c.frameScrubber.scrub(dir, raw)
+			sid, tid := c.rawFrameScope(dir, scrubbed)
+			c.emitter.RawFrame(sid, tid, label, scrubbed)
 		},
 		OnMalformed: func(err error, raw json.RawMessage) {
 			c.emitter.ProtocolErr("", "", err, scrubDiagnosticAccountFrame(raw))
@@ -223,6 +225,7 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		turnID:         req.TurnID,
 		approvalCtx:    approvalCtx,
 		cancelApproval: cancelApproval,
+		items:          newItemTracker(),
 		ch:             make(chan dialect.TurnResult, 1),
 	}
 	c.activeTurns[req.NativeID] = pt

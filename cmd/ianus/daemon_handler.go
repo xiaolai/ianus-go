@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
+	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/ipc"
 	"github.com/xiaolai/ianus-go/pkg/quota"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
@@ -224,7 +225,9 @@ func (h *runtimeIPCHandler) RunTurn(ctx context.Context, req ipc.RunTurnRequest)
 		return ipc.RunTurnResult{}, err
 	}
 	summary := res.Result.Summary
-	if summary == "" {
+	if res.Result.OutputSource == dialect.OutputConflict {
+		summary = ""
+	} else if summary == "" && res.State == state.TurnCompleted && res.Result.OutputSource == "" {
 		summary = collectTurnDeltas(ctx, h.rt, res.SessionID, res.TurnID)
 	}
 	return ipc.RunTurnResult{
@@ -234,13 +237,23 @@ func (h *runtimeIPCHandler) RunTurn(ctx context.Context, req ipc.RunTurnRequest)
 		CommittedOutput: res.CommittedOutput,
 		Deduplicated:    res.Deduplicated,
 		Summary:         summary,
+		OutputSource:    string(res.Result.OutputSource),
 		StopReason:      res.Result.StopReason,
 		Error:           res.Result.Error,
+		ErrorCode:       res.Result.ErrorCode,
 		Result: ipc.RunTurnOutcome{
 			Status:            res.Result.Status,
 			Summary:           res.Result.Summary,
+			SummaryTruncated:  res.Result.SummaryTruncated,
+			Output:            res.Result.Output,
+			OutputSource:      string(res.Result.OutputSource),
+			OutputItemID:      res.Result.OutputItemID,
+			OutputBytes:       res.Result.OutputBytes,
+			OutputTruncated:   res.Result.OutputTruncated,
 			Error:             res.Result.Error,
+			ErrorCode:         res.Result.ErrorCode,
 			StopReason:        res.Result.StopReason,
+			Conflict:          mapIPCConflict(res.Result.Conflict),
 			Usage:             res.Result.Usage,
 			PermissionDenials: res.Result.PermissionDenials,
 		},

@@ -241,12 +241,31 @@ type RunTurnRequest struct {
 	Prompt     string `json:"prompt"`
 }
 
+// OutputConflict mirrors dialect.OutputConflict without importing pkg/dialect.
+type OutputConflict struct {
+	ThreadID     string `json:"thread_id,omitempty"`
+	NativeTurnID string `json:"native_turn_id,omitempty"`
+	ItemID       string `json:"item_id"`
+	DeltaSHA256  string `json:"delta_sha256"`
+	DeltaBytes   int64  `json:"delta_bytes"`
+	ItemSHA256   string `json:"item_sha256"`
+	ItemBytes    int64  `json:"item_bytes"`
+}
+
 // RunTurnOutcome mirrors dialect.TurnResult without importing pkg/dialect.
 type RunTurnOutcome struct {
 	Status            string          `json:"status"`
 	Summary           string          `json:"summary,omitempty"`
+	SummaryTruncated  bool            `json:"summary_truncated,omitempty"`
+	Output            string          `json:"output,omitempty"`
+	OutputSource      string          `json:"output_source,omitempty"`
+	OutputItemID      string          `json:"output_item_id,omitempty"`
+	OutputBytes       int64           `json:"output_bytes,omitempty"`
+	OutputTruncated   bool            `json:"output_truncated,omitempty"`
 	Error             string          `json:"error,omitempty"`
+	ErrorCode         string          `json:"error_code,omitempty"`
 	StopReason        string          `json:"stop_reason,omitempty"`
+	Conflict          *OutputConflict `json:"conflict,omitempty"`
 	Usage             json.RawMessage `json:"usage,omitempty"`
 	PermissionDenials json.RawMessage `json:"permission_denials,omitempty"`
 }
@@ -259,8 +278,10 @@ type RunTurnResult struct {
 	CommittedOutput bool           `json:"committed_output"`
 	Deduplicated    bool           `json:"deduplicated"`
 	Summary         string         `json:"summary,omitempty"`
+	OutputSource    string         `json:"output_source,omitempty"`
 	StopReason      string         `json:"stop_reason,omitempty"`
 	Error           string         `json:"error,omitempty"`
+	ErrorCode       string         `json:"error_code,omitempty"`
 	Result          RunTurnOutcome `json:"result"`
 }
 

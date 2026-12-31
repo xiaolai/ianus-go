@@ -114,8 +114,11 @@ func streamActivities(ctx context.Context, name string, args []string, stdout, s
 	level := fs.Int("level", int(activity.LevelL2), "max level: 0|1|2")
 	asJSON := fs.Bool("json", false, "emit newline-delimited JSON")
 	follow := false
+	outcome := false
 	if allowFollow {
 		fs.BoolVar(&follow, "follow", false, "stream new events until interrupted")
+	} else {
+		fs.BoolVar(&outcome, "outcome", false, "reconstruct turn outcome strictly from L0+L1 journal events")
 	}
 	if helped, err := parseFlags(fs, args, stdout, stderr); err != nil || helped {
 		return err
@@ -125,6 +128,34 @@ func streamActivities(ctx context.Context, name string, args []string, stdout, s
 	}
 	if *level < 0 || *level > int(activity.LevelL2) {
 		return fmt.Errorf("invalid level %d (expected 0|1|2)", *level)
+	}
+	if outcome {
+		tid := strings.TrimSpace(*turn)
+		if tid == "" {
+			return &exitCodeError{code: 2, err: fmt.Errorf("replay --outcome requires --turn <id>")}
+		}
+		rt, err := openRuntime(ctx, *home, true)
+		if err != nil {
+			return err
+		}
+		defer closeRuntime(ctx, rt)
+		out, err := rt.ReconstructTurnOutcome(ctx, tid)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return writeJSON(stdout, out)
+		}
+		hdr := formatTurnHeader(
+			out.TurnID, out.SessionID, out.State.String(), out.StopReason,
+			string(out.OutputSource), out.ErrorCode,
+			out.OutputTruncated, out.SummaryTruncated,
+		)
+		_, _ = fmt.Fprintf(stdout, "%s evidence=%s redacted=%t\n", hdr, out.Evidence, out.Redacted)
+		if out.Output != "" {
+			_, _ = fmt.Fprintln(stdout, out.Output)
+		}
+		return nil
 	}
 	rt, err := openRuntime(ctx, *home, true)
 	if err != nil {

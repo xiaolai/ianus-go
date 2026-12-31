@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/xiaolai/ianus-go/pkg/account"
+	"github.com/xiaolai/ianus-go/pkg/dialect"
 	"github.com/xiaolai/ianus-go/pkg/ipc"
 	"github.com/xiaolai/ianus-go/pkg/runtime"
 	"github.com/xiaolai/ianus-go/pkg/state"
@@ -260,12 +261,12 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 			return jErr
 		}
 	} else if err == nil {
-		_, _ = fmt.Fprintf(stdout, "turn=%s session=%s state=%s stop=%s\n", res.TurnID, res.SessionID, res.State.String(), res.Result.StopReason)
-		text := res.Result.Summary
-		if text == "" {
-			text = collectTurnDeltas(ctx, rt, sess.SessionID, res.TurnID)
-		}
-		if text != "" {
+		_, _ = fmt.Fprintln(stdout, formatTurnHeader(
+			res.TurnID, res.SessionID, res.State.String(), res.Result.StopReason,
+			string(res.Result.OutputSource), res.Result.ErrorCode,
+			res.Result.OutputTruncated, res.Result.SummaryTruncated,
+		))
+		if text := resolveTurnDisplayText(ctx, rt, res); text != "" {
 			_, _ = fmt.Fprintln(stdout, text)
 		}
 	}
@@ -291,9 +292,23 @@ func runTurnViaDaemon(ctx context.Context, cli *ipc.Client, req ipc.RunTurnReque
 			return jErr
 		}
 	} else {
-		_, _ = fmt.Fprintf(stdout, "turn=%s session=%s state=%s stop=%s\n", res.TurnID, res.SessionID, res.State, res.StopReason)
-		if res.Summary != "" {
-			_, _ = fmt.Fprintln(stdout, res.Summary)
+		_, _ = fmt.Fprintln(stdout, formatTurnHeader(
+			res.TurnID, res.SessionID, res.State, res.StopReason,
+			res.OutputSource, res.ErrorCode,
+			res.Result.OutputTruncated, res.Result.SummaryTruncated,
+		))
+		if res.State == state.TurnCompleted.String() &&
+			res.OutputSource != string(dialect.OutputConflict) &&
+			res.Result.OutputSource != string(dialect.OutputConflict) {
+			text := ""
+			if res.Result.Output != "" {
+				text = res.Result.Output
+			} else if res.OutputSource == "" {
+				text = res.Summary
+			}
+			if text != "" {
+				_, _ = fmt.Fprintln(stdout, text)
+			}
 		}
 	}
 	if res.State != state.TurnCompleted.String() {

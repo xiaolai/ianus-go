@@ -47,18 +47,21 @@ func (c *Client) handleNotification(n rpc.IncomingNotification) {
 			c.emitter.ProtocolErr("", "", fmt.Errorf("codexapp turn/completed: %w", err), n.Raw)
 			return
 		}
-		status := mapTurnStatus(p.Turn.Status)
+		status, errCode, errMsg := turnStatusOutcome(p.Turn.Status)
 		res := dialect.TurnResult{
 			Status:     status,
 			StopReason: p.Turn.Status,
+			ErrorCode:  errCode,
 		}
-		if p.Turn.Error != nil {
+		if p.Turn.Error != nil && p.Turn.Error.Message != "" {
 			res.Error = p.Turn.Error.Message
+		} else if errMsg != "" {
+			res.Error = errMsg
 		}
-		kind := activity.KindTurnCompleted
+		kind := activity.KindTurnFailed
 		switch status {
-		case "failed":
-			kind = activity.KindTurnFailed
+		case "completed":
+			kind = activity.KindTurnCompleted
 		case "cancelled":
 			kind = activity.KindTurnCancelled
 		}
@@ -85,7 +88,7 @@ func (c *Client) handleNotification(n rpc.IncomingNotification) {
 	case "item/agentMessage/delta":
 		var p deltaEventParams
 		_ = json.Unmarshal(n.Params, &p)
-		sid, tid, ok := c.recordMessageDelta(p.ThreadID, p.TurnID, p.Delta)
+		sid, tid, ok := c.recordMessageDelta(p.ThreadID, p.TurnID, p.ItemID, p.Delta)
 		if !ok {
 			return
 		}
@@ -200,8 +203,16 @@ func (c *Client) handleItemEvent(n rpc.IncomingNotification, completed bool) {
 	case "plan":
 		c.emitter.Event(activity.LevelL1, activity.KindPlanUpdated, sid, tid, n.Params, n.Raw)
 	case "agentMessage":
-		if !completed && hasItemContent(p.Item) {
+		if hasItemContent(p.Item) {
 			c.markFirstOutput(p.ThreadID, p.TurnID)
+		}
+		if !completed {
+			c.recordItemStarted(p.ThreadID, p.TurnID, p.Item)
+			return
+		}
+		mcSid, mcTid, payload, mcOK := c.recordItemCompleted(p.ThreadID, p.TurnID, p.Item)
+		if mcOK && mcSid != "" && mcTid != "" {
+			c.emitter.Event(activity.LevelL1, activity.KindMessageCompleted, mcSid, mcTid, payload, nil)
 		}
 	case "userMessage", "hookPrompt", "contextCompaction", "enteredReviewMode", "exitedReviewMode":
 		// Non-output lifecycle items: never emit KindTool* or trigger first output.
@@ -211,7 +222,7 @@ func (c *Client) handleItemEvent(n rpc.IncomingNotification, completed bool) {
 }
 
 func hasItemContent(item itemEnvelope) bool {
-	if strings.TrimSpace(item.Text) != "" {
+	if item.Text != nil && strings.TrimSpace(*item.Text) != "" {
 		return true
 	}
 	trimmed := bytes.TrimSpace(item.Content)

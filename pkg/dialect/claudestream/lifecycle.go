@@ -257,9 +257,18 @@ func (c *Client) handleResult(env inboundEnvelope, raw json.RawMessage) {
 	res := dialect.TurnResult{
 		Status:            status,
 		Summary:           env.Result,
+		OutputSource:      dialect.OutputNone,
 		StopReason:        env.StopReason,
 		Usage:             dialect.CloneRaw(env.Usage),
 		PermissionDenials: dialect.CloneRaw(env.PermissionDenials),
+	}
+	if status == "completed" && env.Result != "" {
+		out := dialect.NewBoundedUTF8(dialect.MaxOutputBytes)
+		out.WriteString(env.Result)
+		res.Output = out.String()
+		res.OutputBytes = int64(len(env.Result))
+		res.OutputTruncated = out.Truncated()
+		res.OutputSource = dialect.OutputResultFrame
 	}
 	if status == "failed" {
 		if env.Subtype != "" && env.Subtype != "success" {

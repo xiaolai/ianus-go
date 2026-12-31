@@ -356,7 +356,7 @@ func isRuntimeOwnedActivityKind(kind activity.Kind) bool {
 		activity.KindQuotaObserved, activity.KindAccountStatus:
 		return true
 	case activity.KindServerState, activity.KindSessionState, activity.KindMessageDelta,
-		activity.KindThoughtDelta, activity.KindToolStarted, activity.KindToolUpdated,
+		activity.KindMessageCompleted, activity.KindThoughtDelta, activity.KindToolStarted, activity.KindToolUpdated,
 		activity.KindToolCompleted, activity.KindSubagentStarted, activity.KindSubagentDone,
 		activity.KindApprovalRes, activity.KindUsageUpdated, activity.KindPlanUpdated,
 		activity.KindRawFrame, activity.KindDiagnosticStderr, activity.KindSubscriberLagged:

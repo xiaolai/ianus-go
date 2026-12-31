@@ -151,14 +151,47 @@ type StartTurnRequest struct {
 	Model     string
 }
 
+// OutputSource identifies the provenance of TurnResult.Output.
+type OutputSource string
+
+const (
+	OutputNone          OutputSource = "none"
+	OutputVerified      OutputSource = "verified"
+	OutputItemCompleted OutputSource = "item_completed"
+	OutputDeltaOnly     OutputSource = "delta_only"
+	OutputResultFrame   OutputSource = "result_frame"
+	OutputConflict      OutputSource = "conflict"
+)
+
+// OutputConflictDetail records raw-byte provenance when streamed deltas contradict
+// an authoritative item/completed text payload for the same agentMessage item.
+// Named OutputConflictDetail because OutputConflict is the OutputSource constant.
+type OutputConflictDetail struct {
+	ThreadID     string `json:"thread_id,omitempty"`
+	NativeTurnID string `json:"native_turn_id,omitempty"`
+	ItemID       string `json:"item_id"`
+	DeltaSHA256  string `json:"delta_sha256"`
+	DeltaBytes   int64  `json:"delta_bytes"`
+	ItemSHA256   string `json:"item_sha256"`
+	ItemBytes    int64  `json:"item_bytes"`
+}
+
 // TurnResult reports the terminal outcome of a turn.
 type TurnResult struct {
-	Status            string          `json:"status"`
-	Summary           string          `json:"summary,omitempty"`
-	Error             string          `json:"error,omitempty"`
-	StopReason        string          `json:"stop_reason,omitempty"`
-	Usage             json.RawMessage `json:"usage,omitempty"`
-	PermissionDenials json.RawMessage `json:"permission_denials,omitempty"`
+	Status            string                `json:"status"`
+	Summary           string                `json:"summary,omitempty"`
+	Output            string                `json:"output,omitempty"`
+	OutputSource      OutputSource          `json:"output_source,omitempty"`
+	OutputItemID      string                `json:"output_item_id,omitempty"`
+	OutputBytes       int64                 `json:"output_bytes,omitempty"`
+	OutputTruncated   bool                  `json:"output_truncated,omitempty"`
+	SummaryTruncated  bool                  `json:"summary_truncated,omitempty"`
+	Error             string                `json:"error,omitempty"`
+	ErrorCode         string                `json:"error_code,omitempty"`
+	StopReason        string                `json:"stop_reason,omitempty"`
+	Conflict          *OutputConflictDetail `json:"conflict,omitempty"`
+	Usage             json.RawMessage       `json:"usage,omitempty"`
+	PermissionDenials json.RawMessage       `json:"permission_denials,omitempty"`
 }
 
 // ApprovalDecisionKind selects how a reverse approval prompt is resolved.

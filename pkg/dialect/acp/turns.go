@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
@@ -17,7 +15,6 @@ import (
 )
 
 const (
-	maxSummaryBytes      = 64 * 1024
 	drainNotifTimeout    = 2 * time.Second
 	abandonCancelTimeout = 2 * time.Second
 )
@@ -35,8 +32,19 @@ type activePrompt struct {
 	wireDoneCh     chan struct{}
 	approvalCtx    context.Context
 	cancelApproval context.CancelFunc
-	summary        strings.Builder
+	summary        dialect.BoundedUTF8
+	output         dialect.BoundedUTF8
+	outputBytes    int64
 	usage          json.RawMessage
+}
+
+type promptSnapshot struct {
+	summary      string
+	summaryTrunc bool
+	output       string
+	outputTrunc  bool
+	outputBytes  int64
+	usage        json.RawMessage
 }
 
 type promptCallResult struct {
@@ -81,14 +89,14 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 	}
 
 	drainErr := c.drainNotifications() //nolint:contextcheck // drains against connection ctx so completed turns are not truncated by caller ctx
-	summary, fallbackUsage := c.finalizePrompt(req.NativeID, ap, drainErr)
+	snap := c.finalizePrompt(req.NativeID, ap, drainErr)
 	if callRes.err != nil {
-		return c.handlePromptError(req, callRes.err, summary, fallbackUsage)
+		return c.handlePromptError(req, callRes.err, snap)
 	}
 
 	usage := dialect.CloneRaw(callRes.resp.Usage)
 	if isEmptyOrNullJSON(usage) {
-		usage = fallbackUsage
+		usage = snap.usage
 	}
 	status := mapStopReason(callRes.resp.StopReason)
 	kind := activity.KindTurnCompleted
@@ -96,12 +104,21 @@ func (c *Client) StartTurn(ctx context.Context, req dialect.StartTurnRequest) (d
 		kind = activity.KindTurnCancelled
 	}
 	c.emitter.Event(activity.LevelL0, kind, req.SessionID, req.TurnID, callRes.resp, nil)
-	return dialect.TurnResult{
-		Status:     status,
-		Summary:    summary,
-		StopReason: callRes.resp.StopReason,
-		Usage:      usage,
-	}, nil
+	res := dialect.TurnResult{
+		Status:           status,
+		Summary:          snap.summary,
+		SummaryTruncated: snap.summaryTrunc,
+		OutputSource:     dialect.OutputNone,
+		StopReason:       callRes.resp.StopReason,
+		Usage:            usage,
+	}
+	if status == "completed" && snap.output != "" {
+		res.Output = snap.output
+		res.OutputBytes = snap.outputBytes
+		res.OutputTruncated = snap.outputTrunc
+		res.OutputSource = dialect.OutputDeltaOnly
+	}
+	return res, nil
 }
 
 func (c *Client) registerPrompt(req dialect.StartTurnRequest) (*activePrompt, error) {
@@ -126,6 +143,8 @@ func (c *Client) registerPrompt(req dialect.StartTurnRequest) (*activePrompt, er
 		wireDoneCh:     make(chan struct{}),
 		approvalCtx:    approvalCtx,
 		cancelApproval: cancelApproval,
+		summary:        dialect.NewBoundedUTF8(dialect.MaxSummaryBytes),
+		output:         dialect.NewBoundedUTF8(dialect.MaxOutputBytes),
 	}
 	c.activePrompts[req.NativeID] = ap
 	if req.SessionID != "" {
@@ -248,11 +267,17 @@ func (c *Client) drainNotifications() error {
 	return c.conn.DrainNotifications(drainCtx)
 }
 
-func (c *Client) finalizePrompt(nativeID string, ap *activePrompt, drainErr error) (string, json.RawMessage) {
+func (c *Client) finalizePrompt(nativeID string, ap *activePrompt, drainErr error) promptSnapshot {
 	c.mu.Lock()
 	ap.done = true
-	summary := ap.summary.String()
-	usage := dialect.CloneRaw(ap.usage)
+	snap := promptSnapshot{
+		summary:      ap.summary.String(),
+		summaryTrunc: ap.summary.Truncated(),
+		output:       ap.output.String(),
+		outputTrunc:  ap.output.Truncated(),
+		outputBytes:  ap.outputBytes,
+		usage:        dialect.CloneRaw(ap.usage),
+	}
 	if drainErr != nil && !errors.Is(drainErr, rpc.ErrConnClosed) {
 		c.taintedSessions[nativeID] = true
 	}
@@ -261,17 +286,19 @@ func (c *Client) finalizePrompt(nativeID string, ap *activePrompt, drainErr erro
 	}
 	c.mu.Unlock()
 	ap.cancelApproval()
-	return summary, usage
+	return snap
 }
 
-func (c *Client) handlePromptError(req dialect.StartTurnRequest, err error, summary string, usage json.RawMessage) (dialect.TurnResult, error) {
+func (c *Client) handlePromptError(req dialect.StartTurnRequest, err error, snap promptSnapshot) (dialect.TurnResult, error) {
 	var rpcErr *rpc.RPCError
 	if errors.As(err, &rpcErr) && rpcErr.Code == rpc.CodeRequestCancelled {
 		res := dialect.TurnResult{
-			Status:     "cancelled",
-			Summary:    summary,
-			StopReason: "cancelled",
-			Usage:      usage,
+			Status:           "cancelled",
+			Summary:          snap.summary,
+			SummaryTruncated: snap.summaryTrunc,
+			OutputSource:     dialect.OutputNone,
+			StopReason:       "cancelled",
+			Usage:            snap.usage,
 		}
 		c.emitter.Event(activity.LevelL0, activity.KindTurnCancelled, req.SessionID, req.TurnID, res, nil)
 		return res, nil
@@ -279,10 +306,12 @@ func (c *Client) handlePromptError(req dialect.StartTurnRequest, err error, summ
 	mapped := c.wrapCallError("session/prompt", err)
 	if errors.Is(mapped, dialect.ErrClientClosed) {
 		res := dialect.TurnResult{
-			Status:  "lost",
-			Summary: summary,
-			Error:   mapped.Error(),
-			Usage:   usage,
+			Status:           "lost",
+			Summary:          snap.summary,
+			SummaryTruncated: snap.summaryTrunc,
+			OutputSource:     dialect.OutputNone,
+			Error:            mapped.Error(),
+			Usage:            snap.usage,
 		}
 		c.emitter.Event(activity.LevelL0, activity.KindTurnLost, req.SessionID, req.TurnID, struct {
 			Error string `json:"error"`
@@ -293,10 +322,12 @@ func (c *Client) handlePromptError(req dialect.StartTurnRequest, err error, summ
 		Error string `json:"error"`
 	}{Error: mapped.Error()}, nil)
 	return dialect.TurnResult{
-		Status:  "failed",
-		Summary: summary,
-		Error:   mapped.Error(),
-		Usage:   usage,
+		Status:           "failed",
+		Summary:          snap.summary,
+		SummaryTruncated: snap.summaryTrunc,
+		OutputSource:     dialect.OutputNone,
+		Error:            mapped.Error(),
+		Usage:            snap.usage,
 	}, mapped
 }
 
@@ -323,7 +354,9 @@ func (c *Client) recordMessageChunk(nativeID string, raw json.RawMessage) {
 	}
 	c.mu.Lock()
 	if ap, ok := c.activePrompts[nativeID]; ok && !ap.abandoned && !ap.done {
-		appendBounded(&ap.summary, text, maxSummaryBytes)
+		ap.summary.WriteString(text)
+		ap.output.WriteString(text)
+		ap.outputBytes += int64(len(text))
 	}
 	c.mu.Unlock()
 }
@@ -337,21 +370,6 @@ func (c *Client) recordUsageUpdate(nativeID string, raw json.RawMessage) {
 		ap.usage = dialect.CloneRaw(raw)
 	}
 	c.mu.Unlock()
-}
-
-func appendBounded(b *strings.Builder, s string, limit int) {
-	rem := limit - b.Len()
-	if rem <= 0 || s == "" {
-		return
-	}
-	if len(s) > rem {
-		cut := rem
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		s = s[:cut]
-	}
-	b.WriteString(s)
 }
 
 func isEmptyOrNullJSON(raw json.RawMessage) bool {

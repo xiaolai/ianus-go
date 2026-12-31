@@ -30,6 +30,7 @@ const (
 	KindTurnCancelled    Kind = "turn.cancelled"
 	KindTurnLost         Kind = "turn.lost"
 	KindMessageDelta     Kind = "message.delta"
+	KindMessageCompleted Kind = "message.completed"
 	KindThoughtDelta     Kind = "thought.delta"
 	KindToolStarted      Kind = "tool.started"
 	KindToolUpdated      Kind = "tool.updated"

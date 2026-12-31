@@ -3,6 +3,7 @@ package codexapp
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/xiaolai/ianus-go/pkg/dialect"
@@ -115,7 +116,8 @@ type turnEventParams struct {
 type itemEnvelope struct {
 	ID      string          `json:"id"`
 	Type    string          `json:"type"`
-	Text    string          `json:"text,omitempty"`
+	Phase   string          `json:"phase,omitempty"`
+	Text    *string         `json:"text,omitempty"`
 	Content json.RawMessage `json:"content,omitempty"`
 }
 
@@ -191,17 +193,19 @@ func mapRPCError(method string, err error) error {
 }
 
 func mapTurnStatus(status string) string {
+	mapped, _, _ := turnStatusOutcome(status)
+	return mapped
+}
+
+func turnStatusOutcome(status string) (mappedStatus, errCode, errMsg string) {
 	switch status {
 	case "completed":
-		return "completed"
+		return "completed", "", ""
 	case "interrupted":
-		return "cancelled"
+		return "cancelled", "cancelled", ""
 	case "failed":
-		return "failed"
+		return "failed", "turn_failed", ""
 	default:
-		if status == "" {
-			return "completed"
-		}
-		return status
+		return "failed", "invalid_terminal_status", fmt.Sprintf("codexapp: invalid terminal status %q", status)
 	}
 }

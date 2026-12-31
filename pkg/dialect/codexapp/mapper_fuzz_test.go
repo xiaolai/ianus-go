@@ -56,7 +56,7 @@ func FuzzCodexAppMapper(f *testing.F) {
 			t.Fatalf("ScrubEmailFields broke JSON validity:\n in=%s\n out=%s", raw, diag)
 		}
 		_ = mapTurnStatus(method)
-		_ = hasItemContent(itemEnvelope{Text: params, Content: raw})
+		_ = hasItemContent(itemEnvelope{Text: &params, Content: raw})
 
 		for _, env := range envs {
 			if !env.Redacted {

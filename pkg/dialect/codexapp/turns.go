@@ -4,13 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"unicode/utf8"
 
 	"github.com/xiaolai/ianus-go/pkg/activity"
 	"github.com/xiaolai/ianus-go/pkg/dialect"
 )
-
-const maxSummaryBytes = 64 * 1024
 
 type deferredCompletion struct {
 	res    dialect.TurnResult
@@ -89,7 +86,7 @@ func (c *Client) bindNativeTurnLocked(threadID string, pt *pendingTurn, nativeTu
 	pt.deferred = nil
 	if ok {
 		dcCopy := dc
-		dcCopy.res = finalizeResultLocked(pt, dcCopy.res)
+		dcCopy.res, dcCopy.kind = finalizeResultLocked(pt, dcCopy.res, dcCopy.kind)
 		pt.done = true
 		pt.interruptRequested = false
 		c.lastCompleted[threadID] = nativeTurnID
@@ -144,7 +141,7 @@ func (c *Client) completeTurn(
 		return
 	}
 	sid, tid := pt.sessionID, pt.turnID
-	res = finalizeResultLocked(pt, res)
+	res, kind = finalizeResultLocked(pt, res, kind)
 	pt.done = true
 	pt.interruptRequested = false
 	cancel := pt.cancelApproval
@@ -162,14 +159,62 @@ func (c *Client) completeTurn(
 	})
 }
 
-func finalizeResultLocked(pt *pendingTurn, res dialect.TurnResult) dialect.TurnResult {
-	if res.Summary == "" && len(pt.summary) > 0 {
-		res.Summary = string(pt.summary)
+func finalizeResultLocked(pt *pendingTurn, res dialect.TurnResult, kind activity.Kind) (dialect.TurnResult, activity.Kind) {
+	if pt.items != nil {
+		if conflict := pt.items.firstConflict(); conflict != nil {
+			res.Status = "failed"
+			res.ErrorCode = "output_conflict"
+			res.OutputSource = dialect.OutputConflict
+			res.Conflict = conflict
+			res.Output = ""
+			res.Summary = ""
+			res.OutputItemID = ""
+			res.OutputBytes = 0
+			res.OutputTruncated = false
+			res.SummaryTruncated = false
+			if res.Error == "" {
+				res.Error = outputConflictMsg
+			} else {
+				res.Error = res.Error + "; " + outputConflictMsg
+			}
+			kind = activity.KindTurnFailed
+		} else {
+			win, hasWin := pt.items.winner()
+			if res.Status == "completed" {
+				if hasWin {
+					res.Output = win.output
+					res.OutputSource = win.source
+					res.OutputItemID = win.itemID
+					res.OutputBytes = win.outputBytes
+					res.OutputTruncated = win.outputTruncated
+					res.Summary = win.summary
+					res.SummaryTruncated = win.summaryTruncated
+				} else {
+					res.Output = ""
+					res.OutputSource = dialect.OutputNone
+					res.OutputItemID = ""
+					res.OutputBytes = 0
+					res.OutputTruncated = false
+					res.Summary = ""
+					res.SummaryTruncated = false
+				}
+			} else {
+				res.Output = ""
+				res.OutputSource = dialect.OutputNone
+				res.OutputItemID = ""
+				res.OutputBytes = 0
+				res.OutputTruncated = false
+				if hasWin {
+					res.Summary = win.summary
+					res.SummaryTruncated = win.summaryTruncated
+				}
+			}
+		}
 	}
 	if len(res.Usage) == 0 && len(pt.lastUsage) > 0 {
 		res.Usage = dialect.CloneRaw(pt.lastUsage)
 	}
-	return res
+	return res, kind
 }
 
 func (c *Client) emitAndFinish(pt *pendingTurn, sid, tid string, dc deferredCompletion) {
@@ -240,7 +285,7 @@ func (c *Client) markFirstOutput(threadID, nativeTurnID string) {
 	}
 }
 
-func (c *Client) recordMessageDelta(threadID, nativeTurnID, delta string) (sessionID, turnID string, ok bool) {
+func (c *Client) recordMessageDelta(threadID, nativeTurnID, itemID, delta string) (sessionID, turnID string, ok bool) {
 	var firstTurnID string
 	c.mu.Lock()
 	sessionID, turnID, ok = c.sessionAndTurnForNativeLocked(threadID, nativeTurnID)
@@ -249,14 +294,14 @@ func (c *Client) recordMessageDelta(threadID, nativeTurnID, delta string) (sessi
 		return "", "", false
 	}
 	if pt := c.activeTurns[threadID]; pt != nil && !pt.done {
-		if delta != "" && len(pt.summary) < maxSummaryBytes {
-			rem := maxSummaryBytes - len(pt.summary)
-			chunk := delta
-			if len(chunk) > rem {
-				chunk = truncateUTF8(chunk, rem)
-			}
-			pt.summary = append(pt.summary, chunk...)
+		if pt.items == nil {
+			pt.items = newItemTracker()
 		}
+		effTurnID := nativeTurnID
+		if effTurnID == "" {
+			effTurnID = pt.nativeTurnID
+		}
+		pt.items.recordDelta(threadID, effTurnID, itemID, delta)
 		if c.cb.OnFirstOutput != nil && !pt.firstOutput {
 			pt.firstOutput = true
 			firstTurnID = pt.turnID
@@ -267,6 +312,42 @@ func (c *Client) recordMessageDelta(threadID, nativeTurnID, delta string) (sessi
 		c.cb.OnFirstOutput(firstTurnID)
 	}
 	return sessionID, turnID, true
+}
+
+func (c *Client) recordItemStarted(threadID, nativeTurnID string, item itemEnvelope) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, _, ok := c.sessionAndTurnForNativeLocked(threadID, nativeTurnID); !ok {
+		return
+	}
+	if pt := c.activeTurns[threadID]; pt != nil && !pt.done {
+		if pt.items == nil {
+			pt.items = newItemTracker()
+		}
+		pt.items.recordStarted(item)
+	}
+}
+
+func (c *Client) recordItemCompleted(threadID, nativeTurnID string, item itemEnvelope) (sessionID, turnID string, payload messageCompletedPayload, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sessionID, turnID, ok = c.sessionAndTurnForNativeLocked(threadID, nativeTurnID)
+	if !ok {
+		return "", "", messageCompletedPayload{}, false
+	}
+	pt := c.activeTurns[threadID]
+	if pt == nil || pt.done {
+		return "", "", messageCompletedPayload{}, false
+	}
+	if pt.items == nil {
+		pt.items = newItemTracker()
+	}
+	effTurnID := nativeTurnID
+	if effTurnID == "" {
+		effTurnID = pt.nativeTurnID
+	}
+	payload = pt.items.recordCompleted(threadID, effTurnID, item)
+	return sessionID, turnID, payload, true
 }
 
 func (c *Client) recordUsage(threadID, nativeTurnID string, usage json.RawMessage) (sessionID, turnID string, ok bool) {
@@ -282,14 +363,4 @@ func (c *Client) recordUsage(threadID, nativeTurnID string, usage json.RawMessag
 	}
 	c.mu.Unlock()
 	return sessionID, turnID, true
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
-		maxBytes--
-	}
-	return s[:maxBytes]
 }
