@@ -147,8 +147,18 @@ func checkJSONDepth(data []byte, maxDepth int) error {
 	return nil
 }
 
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 func writeNDJSONFrame(w io.Writer, v any) error {
-	raw, err := json.Marshal(v)
+	raw, err := marshalJSONNoEscape(v)
 	if err != nil {
 		return err
 	}

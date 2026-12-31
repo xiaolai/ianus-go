@@ -213,7 +213,7 @@ func marshalResult(id string, v any, err error) Response {
 	if err != nil {
 		return Response{ID: id, Error: toRPCError("handler_error", err)}
 	}
-	raw, mErr := json.Marshal(v)
+	raw, mErr := marshalJSONNoEscape(v)
 	if mErr != nil {
 		return Response{ID: id, Error: toRPCError("internal_error", mErr)}
 	}

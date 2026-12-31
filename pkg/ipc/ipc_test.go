@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -1345,5 +1346,50 @@ func TestIPCErrorPathsAndCoverage(t *testing.T) {
 	}
 	if err := srv.Close(); err != nil {
 		t.Fatalf("srv.Close: %v", err)
+	}
+}
+
+func TestRunTurnLargeHTMLPayloadUnderDefaultFrameLimit(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 12000; i++ {
+		_, _ = fmt.Fprintf(&b, "<tr><td>%05d</td></tr>", i)
+	}
+	htmlTable := b.String()
+	summary := htmlTable[:64*1024]
+
+	sock := shortSocketPath(t, "html.sock")
+	h := &fakeTurnHandler{
+		runTurnFn: func(_ context.Context, _ RunTurnRequest) (RunTurnResult, error) {
+			return RunTurnResult{
+				TurnID:       "t-html",
+				SessionID:    "s-html",
+				State:        "completed",
+				Summary:      summary,
+				OutputSource: "delta_only",
+				Result: RunTurnOutcome{
+					Status:           "completed",
+					Summary:          summary,
+					SummaryTruncated: true,
+					Output:           htmlTable,
+					OutputSource:     "delta_only",
+					OutputBytes:      int64(len(htmlTable)),
+				},
+			}, nil
+		},
+	}
+	startTestServer(t, ServerConfig{SocketPath: sock, Handler: h})
+
+	cli, err := Dial(context.Background(), sock)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	res, err := cli.RunTurn(context.Background(), RunTurnRequest{Prompt: "table"})
+	if err != nil {
+		t.Fatalf("RunTurn large HTML err = %v", err)
+	}
+	if res.Result.Output != htmlTable || res.Summary != summary || res.Result.Summary != summary {
+		t.Fatalf("large HTML roundtrip mismatch: out=%d sum=%d rsum=%d", len(res.Result.Output), len(res.Summary), len(res.Result.Summary))
 	}
 }

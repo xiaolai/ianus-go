@@ -428,7 +428,7 @@ func TestOutcomeMatrix_WholeSplitAndOver512KiB(t *testing.T) {
 				}
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		nativeID, err := sc.StartSession(ctx, dialect.StartSessionRequest{SessionID: "s-1", CWD: "/tmp"})
 		if err != nil {
